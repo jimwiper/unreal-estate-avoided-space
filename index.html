@@ -1,0 +1,2124 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>ありそうでなかった宇宙</title>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+JP:wght@400;700&display=swap" rel="stylesheet">
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { width: 100%; height: 100%; background: #070a10; overflow: hidden; }
+canvas { display: block; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+
+const cvs = document.getElementById('c');
+const ctx  = cvs.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+
+// ─── レイアウト定数 ───────────────────────────
+const N_COLS   = 3;
+const MX       = 56;    // 左右マージン
+const GUTTER   = 22;    // カラム間隔
+const HEADER_H = 128;   // ヘッダー高さ
+const MB       = 44;    // 下マージン
+const FS       = 15;    // 本文フォントサイズ
+const LH       = 26;    // 行高
+const OBS_GAP  = 13;    // 障害物とテキストの隙間
+const MIN_SEG  = 22;    // 最小セグメント幅
+
+// ─── 文字幅キャッシュ ─────────────────────────
+const CWC = new Map();
+function cw(ch) {
+  let v = CWC.get(ch);
+  if (v === undefined) { v = ctx.measureText(ch).width; CWC.set(ch, v); }
+  return v;
+}
+
+// ─── テキストレイアウト（複数障害物対応） ─────
+// 区間リストから [sl, sr] を除いた結果を返す
+function subtractInterval(ivs, sl, sr) {
+  const out = [];
+  for (const [l, r] of ivs) {
+    if (sr <= l || sl >= r) { out.push([l, r]); continue; }
+    if (l < sl) out.push([l, sl]);
+    if (sr < r) out.push([sr, r]);
+  }
+  return out;
+}
+
+// ポリゴン障害物: y範囲 [lT,lB] でのx区間を返す
+function polyXRange(poly, lT, lB) {
+  const n = poly.length;
+  let minX = Infinity, maxX = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const p1 = poly[i], p2 = poly[(i+1)%n];
+    const y1 = p1.y, y2 = p2.y;
+    if (Math.max(y1,y2) <= lT || Math.min(y1,y2) >= lB) continue;
+    const dy = y2 - y1;
+    const t1 = Math.max(0, Math.min(1, dy === 0 ? 0 : (lT-y1)/dy));
+    const t2 = Math.max(0, Math.min(1, dy === 0 ? 1 : (lB-y1)/dy));
+    const x1 = p1.x + t1*(p2.x-p1.x), x2 = p1.x + t2*(p2.x-p1.x);
+    minX = Math.min(minX, x1, x2); maxX = Math.max(maxX, x1, x2);
+  }
+  return minX <= maxX ? [minX, maxX] : null;
+}
+
+// 行バンド [lT, lB] におけるカラム内の描画可能セグメントを返す
+function colSegs(colX, colW, lT, lB, obstacles) {
+  let avail = [[colX, colX + colW]];
+
+  for (const o of obstacles) {
+    let exL, exR;
+    if (o.poly) {
+      const range = polyXRange(o.poly, lT, lB);
+      if (!range) continue;
+      exL = range[0] - OBS_GAP; exR = range[1] + OBS_GAP;
+    } else {
+      const cr = o.r + OBS_GAP;
+      if (o.x + cr <= colX || o.x - cr >= colX + colW) continue;
+      const yn  = Math.max(lT, Math.min(lB, o.y));
+      const dy  = yn - o.y;
+      const dx2 = cr * cr - dy * dy;
+      if (dx2 <= 0) continue;
+      const dx = Math.sqrt(dx2);
+      exL = Math.max(o.x - dx, colX);
+      exR = Math.min(o.x + dx, colX + colW);
+    }
+    if (exL >= exR) continue;
+    avail = subtractInterval(avail, exL, exR);
+  }
+
+  return avail
+    .filter(([l, r]) => r - l > MIN_SEG)
+    .map(([l, r]) => [l, r - l]);
+}
+
+// 本文を3カラムに流し込む
+function renderText(text, obstacles) {
+  ctx.font         = `${FS}px 'Noto Serif JP', 'Hiragino Mincho ProN', 'Yu Mincho', serif`;
+  ctx.fillStyle    = 'rgba(210, 196, 172, 0.86)';
+  ctx.textBaseline = 'alphabetic';
+
+  const colW = (W - 2 * MX - (N_COLS - 1) * GUTTER) / N_COLS;
+  let ci = 0;
+
+  for (let ci_ = 0; ci_ < N_COLS; ci_++) {
+    if (ci >= text.length) break;
+    const colX = MX + ci_ * (colW + GUTTER);
+    let y = HEADER_H + FS;
+
+    while (ci < text.length && y <= H - MB) {
+      if (text[ci] === '\n') { ci++; y += LH; continue; }
+
+      const lT   = y - FS;
+      const lB   = lT + LH;
+      const segs = colSegs(colX, colW, lT, lB, obstacles);
+
+      if (!segs.length) { y += LH; continue; }
+
+      let next = ci;
+      for (const [sx, sw] of segs) {
+        let tw = 0, t = '', j = next;
+        while (j < text.length) {
+          const ch = text[j];
+          if (ch === '\n') break;
+          const w = cw(ch);
+          if (tw + w > sw && t.length > 0) break;
+          t += ch; tw += w; j++;
+        }
+        if (t) ctx.fillText(t, sx, y);
+        next = j;
+      }
+
+      ci = next > ci ? next : ci + 1;
+      y += LH;
+    }
+  }
+}
+
+// ─── 共通UI描画 ───────────────────────────────
+function renderRules() {
+  const colW = (W - 2 * MX - (N_COLS - 1) * GUTTER) / N_COLS;
+  ctx.strokeStyle = 'rgba(200, 175, 130, 0.18)';
+  ctx.lineWidth   = 1;
+  for (let i = 1; i < N_COLS; i++) {
+    const rx = MX + i * (colW + GUTTER) - GUTTER / 2;
+    ctx.beginPath();
+    ctx.moveTo(rx, HEADER_H + 4); ctx.lineTo(rx, H - MB);
+    ctx.stroke();
+  }
+}
+
+function renderHeader(page) {
+  ctx.textBaseline = 'alphabetic';
+  // 上ルール
+  ctx.strokeStyle = 'rgba(200, 175, 130, 0.55)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(MX, 22); ctx.lineTo(W - MX, 22); ctx.stroke();
+  // 章番号
+  ctx.font      = `400 11px 'Noto Serif JP', sans-serif`;
+  ctx.fillStyle = 'rgba(160, 145, 118, 0.7)';
+  ctx.fillText(page.chapter, MX, 40);
+  // タイトル（画面幅に合わせて自動サイズ）
+  const maxW = W - 2 * MX;
+  let lo = 24, hi = 72;
+  while (lo < hi - 1) {
+    const mid = (lo + hi) >> 1;
+    ctx.font = `700 ${mid}px 'Noto Serif JP', serif`;
+    ctx.measureText(page.title).width <= maxW ? (lo = mid) : (hi = mid);
+  }
+  ctx.font      = `700 ${lo}px 'Noto Serif JP', serif`;
+  ctx.fillStyle = 'rgba(240, 225, 198, 0.97)';
+  ctx.fillText(page.title, MX, 40 + lo * 1.05);
+  // 下ルール（二重）
+  ctx.strokeStyle = 'rgba(200, 175, 130, 0.5)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(MX, HEADER_H - 4); ctx.lineTo(W - MX, HEADER_H - 4); ctx.stroke();
+  ctx.strokeStyle = 'rgba(200, 175, 130, 0.18)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(MX, HEADER_H - 1); ctx.lineTo(W - MX, HEADER_H - 1); ctx.stroke();
+}
+
+function renderNav(page, idx) {
+  ctx.font         = '12px sans-serif';
+  ctx.textBaseline = 'alphabetic';
+  // ページ番号（中央）
+  const pg = `${idx + 1} / ${PAGES.length}`;
+  ctx.fillStyle = 'rgba(140, 128, 106, 0.5)';
+  ctx.fillText(pg, W / 2 - ctx.measureText(pg).width / 2, H - 14);
+  // 前へ
+  if (idx > 0) {
+    ctx.fillStyle = 'rgba(190, 175, 148, 0.5)';
+    ctx.fillText('← 前へ', MX, H - 14);
+  }
+  // 次へ
+  if (idx < PAGES.length - 1) {
+    ctx.fillStyle = 'rgba(190, 175, 148, 0.5)';
+    const t = '次へ →';
+    ctx.fillText(t, W - MX - ctx.measureText(t).width, H - 14);
+  }
+  // ヒント
+  if (page.hint) {
+    ctx.fillStyle = 'rgba(110, 100, 82, 0.38)';
+    ctx.fillText(page.hint, MX, H - 30);
+  }
+}
+
+// ═══════════════════════════════════════════════
+// ページ定義
+// 各ページは以下のインターフェースを実装する:
+//   chapter, title, hint, text
+//   init(state)                   ← 初期化
+//   update(state, dt)             ← 毎フレーム更新
+//   getCursor(state, px, py)      ← カーソル形状
+//   onPointerDown(state, px, py)  ← タップ/クリック開始
+//   onPointerDrag(state, px, py)  ← ドラッグ中
+//   onPointerUp(state, px, py, wasDrag) → consumed:bool
+//   getObstacles(state)           ← [{x,y,r}] テキスト回避対象
+//   render(ctx, state)            ← インタラクティブ要素の描画
+// ═══════════════════════════════════════════════
+
+// ─── 海王星描画 ───────────────────────────────
+function drawNeptune(n, time) {
+  const { x, y, r } = n;
+
+  // 外輝
+  const glow = ctx.createRadialGradient(x, y, r * 0.6, x, y, r * 2.6);
+  glow.addColorStop(0, 'rgba(50, 130, 220, 0.16)');
+  glow.addColorStop(1, 'rgba(50, 130, 220, 0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(x, y, r * 2.6, 0, Math.PI * 2); ctx.fill();
+
+  // 本体（大気帯をクリップ内に描画）
+  ctx.save();
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.clip();
+
+  const bg = ctx.createLinearGradient(x, y - r, x, y + r);
+  bg.addColorStop(0.00, 'rgba(8,  22,  68,  1)');
+  bg.addColorStop(0.18, 'rgba(18, 55,  120, 1)');
+  bg.addColorStop(0.30, 'rgba(28, 90,  165, 1)');
+  bg.addColorStop(0.45, 'rgba(20, 70,  148, 1)');
+  bg.addColorStop(0.55, 'rgba(35, 105, 185, 1)');
+  bg.addColorStop(0.70, 'rgba(22, 65,  130, 1)');
+  bg.addColorStop(0.85, 'rgba(14, 42,  95,  1)');
+  bg.addColorStop(1.00, 'rgba(6,  16,  52,  1)');
+  ctx.fillStyle = bg;
+  ctx.fillRect(x - r, y - r, r * 2, r * 2);
+
+  // 大気の揺らぎ
+  for (let i = 0; i < 4; i++) {
+    const by  = y - r + (i + 0.5) * (r * 2 / 4) + Math.sin(time * 0.3 + i) * 5;
+    const bw  = r * (0.5 + 0.45 * Math.sin(i * 1.4));
+    const sl  = ctx.createLinearGradient(x - bw, by, x + bw, by);
+    const a   = 0.06 + 0.04 * Math.sin(time * 0.5 + i);
+    sl.addColorStop(0,   'rgba(65, 148, 248, 0)');
+    sl.addColorStop(0.5, `rgba(65, 148, 248, ${a})`);
+    sl.addColorStop(1,   'rgba(65, 148, 248, 0)');
+    ctx.fillStyle = sl;
+    ctx.fillRect(x - bw, by - 9, bw * 2, 18);
+  }
+  ctx.restore();
+
+  // ハイライト
+  const sp = ctx.createRadialGradient(x - r * 0.35, y - r * 0.40, 0, x - r * 0.35, y - r * 0.40, r * 0.48);
+  sp.addColorStop(0, 'rgba(200, 230, 255, 0.55)');
+  sp.addColorStop(1, 'rgba(200, 230, 255, 0)');
+  ctx.fillStyle = sp;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+
+  // リング（楕円）
+  ctx.save();
+  ctx.translate(x, y); ctx.scale(1, 0.20);
+  ctx.strokeStyle = 'rgba(80, 148, 225, 0.28)'; ctx.lineWidth = 3 / 0.20;
+  ctx.beginPath(); ctx.arc(0, 0, r * 1.38, 0, Math.PI * 2); ctx.stroke();
+  ctx.strokeStyle = 'rgba(80, 148, 225, 0.12)'; ctx.lineWidth = 8 / 0.20;
+  ctx.beginPath(); ctx.arc(0, 0, r * 1.60, 0, Math.PI * 2); ctx.stroke();
+  ctx.restore();
+}
+
+// ─── ダイヤモンド描画（カットダイヤ断面） ─────
+// 5ファセット: クラウン3面 + パビリオン2面
+function drawDiamond(d) {
+  ctx.save();
+  ctx.globalAlpha = d.opacity;
+  ctx.translate(d.x, d.y);
+  ctx.rotate(d.angle);
+
+  const r = d.r;
+  const t  =  0.40; // テーブル幅比率
+  const gy = -0.26; // ガードル（最大幅）のy位置比率
+
+  // 5頂点
+  const A = [-r * t, -r    ]; // テーブル左
+  const B = [ r * t, -r    ]; // テーブル右
+  const C = [ r,     r * gy]; // ガードル右
+  const D = [ 0,     r     ]; // キュレット（底点）
+  const E = [-r,     r * gy]; // ガードル左
+  const M = [ 0,     r * gy]; // ガードル中央（ファセット分割点）
+
+  // ファセット定義 [頂点3つ, RGBA]
+  const facets = [
+    { pts: [A, B, M],    c: [225, 244, 255, 0.96] }, // クラウン中央（最も明るい）
+    { pts: [A, M, E],    c: [185, 225, 255, 0.90] }, // クラウン左
+    { pts: [B, C, M],    c: [165, 210, 252, 0.87] }, // クラウン右
+    { pts: [E, M, D],    c: [105, 172, 245, 0.92] }, // パビリオン左
+    { pts: [M, C, D],    c: [ 82, 152, 238, 0.88] }, // パビリオン右
+  ];
+
+  for (const { pts, c: [r_, g_, b_, a_] } of facets) {
+    ctx.beginPath();
+    ctx.moveTo(...pts[0]);
+    ctx.lineTo(...pts[1]);
+    ctx.lineTo(...pts[2]);
+    ctx.closePath();
+    ctx.fillStyle   = `rgba(${r_},${g_},${b_},${a_})`;
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(230, 245, 255, 0.42)';
+    ctx.lineWidth   = 0.6;
+    ctx.stroke();
+  }
+
+  // テーブル面のハイライト
+  const hl = ctx.createLinearGradient(A[0], A[1], B[0], A[1]);
+  hl.addColorStop(0,   'rgba(255,255,255,0)');
+  hl.addColorStop(0.5, 'rgba(255,255,255,0.38)');
+  hl.addColorStop(1,   'rgba(255,255,255,0)');
+  ctx.beginPath();
+  ctx.moveTo(...A); ctx.lineTo(...B);
+  ctx.lineTo(r * t * 0.5, r * gy * 0.6);
+  ctx.lineTo(-r * t * 0.5, r * gy * 0.6);
+  ctx.closePath();
+  ctx.fillStyle = hl;
+  ctx.fill();
+
+  ctx.restore();
+}
+
+// ═══════════════════════════════════════════════
+// イオページ用 描画・ロジック関数
+// ═══════════════════════════════════════════════
+
+// カルデラの相対座標（dx,dy は r の倍率）
+const IO_CALDERAS = [
+  [ 0.33, -0.52], [-0.28,  0.52],
+  [ 0.62,  0.22], [-0.52, -0.12],
+  [ 0.12,  0.68],
+];
+
+function drawIo(io, time) {
+  const { x, y, r } = io;
+
+  // 外輝（硫黄の黄色）
+  const glow = ctx.createRadialGradient(x, y, r * 0.8, x, y, r * 1.7);
+  glow.addColorStop(0, 'rgba(230, 180, 20, 0.14)');
+  glow.addColorStop(1, 'rgba(230, 180, 20, 0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(x, y, r * 1.7, 0, Math.PI * 2); ctx.fill();
+
+  // 本体（ペパロニピザ = クリップ内に各要素を描く）
+  ctx.save();
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.clip();
+
+  // ベースグラデ（黄色→オレンジ→茶）
+  const base = ctx.createRadialGradient(x - r*0.2, y - r*0.2, 0, x + r*0.1, y + r*0.1, r);
+  base.addColorStop(0,    'rgba(248, 210, 55, 1)');
+  base.addColorStop(0.40, 'rgba(232, 172, 28, 1)');
+  base.addColorStop(0.75, 'rgba(198, 128, 14, 1)');
+  base.addColorStop(1,    'rgba(158,  82,  8, 1)');
+  ctx.fillStyle = base; ctx.fillRect(x - r, y - r, r * 2, r * 2);
+
+  // 表面模様（固定座標で毎回同じ見た目）
+  const features = [
+    // 赤〜橙の硫黄堆積物
+    [ 0.28,  0.08, 0.33, 'rgba(175, 55, 18, 0.62)'],
+    [-0.42,  0.32, 0.25, 'rgba(195, 75, 12, 0.55)'],
+    [ 0.08, -0.48, 0.21, 'rgba(185, 65, 15, 0.50)'],
+    [ 0.52, -0.18, 0.17, 'rgba(178, 58, 18, 0.46)'],
+    [-0.15,  0.55, 0.15, 'rgba(168, 48, 12, 0.42)'],
+    // SO2 白色霜
+    [-0.22, -0.28, 0.27, 'rgba(238, 232, 208, 0.46)'],
+    [ 0.38,  0.42, 0.18, 'rgba(235, 228, 204, 0.38)'],
+    [-0.58,  0.10, 0.15, 'rgba(232, 226, 200, 0.34)'],
+  ];
+  for (const [dx, dy, sr, color] of features) {
+    const bx = x + dx*r, by = y + dy*r, br = sr*r;
+    const g = ctx.createRadialGradient(bx, by, 0, bx, by, br);
+    g.addColorStop(0, color);
+    g.addColorStop(1, color.replace(/[\d.]+\)$/, '0)'));
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(bx, by, br, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // カルデラ（黒点 + 脈動する赤熱グロー）
+  for (const [dx, dy] of IO_CALDERAS) {
+    const cx = x + dx*r, cy = y + dy*r;
+    // 黒点
+    ctx.fillStyle = 'rgba(18, 8, 3, 0.86)';
+    ctx.beginPath(); ctx.arc(cx, cy, r * 0.075, 0, Math.PI * 2); ctx.fill();
+    // 脈動グロー
+    const pulse = 0.28 + 0.22 * Math.sin(time * 2.5 + dx * 9);
+    const cg = ctx.createRadialGradient(cx, cy, 0, cx, cy, r * 0.14);
+    cg.addColorStop(0, `rgba(255, 115, 15, ${pulse})`);
+    cg.addColorStop(1, 'rgba(255, 70, 0, 0)');
+    ctx.fillStyle = cg;
+    ctx.beginPath(); ctx.arc(cx, cy, r * 0.14, 0, Math.PI * 2); ctx.fill();
+  }
+
+  ctx.restore();
+
+  // ハイライト
+  const sp = ctx.createRadialGradient(x - r*0.32, y - r*0.38, 0, x - r*0.32, y - r*0.38, r * 0.44);
+  sp.addColorStop(0, 'rgba(255, 245, 200, 0.42)');
+  sp.addColorStop(1, 'rgba(255, 245, 200, 0)');
+  ctx.fillStyle = sp;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawJupiterBG(s) {
+  const { x, y, r } = s.jupiter;
+
+  ctx.save();
+  ctx.globalAlpha = 0.82;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.clip();
+
+  // 水平帯グラデ
+  const bg = ctx.createLinearGradient(x, y - r, x, y + r);
+  bg.addColorStop(0.00, 'rgba(195, 148, 75,  1)');
+  bg.addColorStop(0.10, 'rgba(228, 198, 132, 1)');
+  bg.addColorStop(0.20, 'rgba(175, 115, 55,  1)');
+  bg.addColorStop(0.32, 'rgba(238, 208, 148, 1)');
+  bg.addColorStop(0.45, 'rgba(182, 125, 65,  1)');
+  bg.addColorStop(0.56, 'rgba(220, 185, 112, 1)');
+  bg.addColorStop(0.68, 'rgba(172, 112, 52,  1)');
+  bg.addColorStop(0.80, 'rgba(232, 198, 138, 1)');
+  bg.addColorStop(1.00, 'rgba(182, 128, 62,  1)');
+  ctx.fillStyle = bg;
+  ctx.fillRect(x - r, y - r, r * 2, r * 2);
+
+  // 大赤斑
+  ctx.save();
+  ctx.translate(x + r * 0.22, y + r * 0.12);
+  ctx.scale(1.6, 1);
+  const grs = ctx.createRadialGradient(0, 0, 0, 0, 0, r * 0.19);
+  grs.addColorStop(0, 'rgba(205, 78, 48, 0.72)');
+  grs.addColorStop(0.6, 'rgba(178, 58, 32, 0.40)');
+  grs.addColorStop(1, 'rgba(155, 48, 28, 0)');
+  ctx.fillStyle = grs;
+  ctx.beginPath(); ctx.arc(0, 0, r * 0.19, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+
+  ctx.restore();
+
+  // 縁暗化
+  const edge = ctx.createRadialGradient(x, y, r * 0.65, x, y, r);
+  edge.addColorStop(0, 'rgba(0,0,0,0)');
+  edge.addColorStop(1, 'rgba(0,0,0,0.38)');
+  ctx.fillStyle = edge;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+
+  // ホバー時のヒントグロー
+  if (s.jupiterHover) {
+    const hl = ctx.createRadialGradient(x, y, r * 0.6, x, y, r * 1.25);
+    hl.addColorStop(0, 'rgba(255, 200, 100, 0.10)');
+    hl.addColorStop(1, 'rgba(255, 200, 100, 0)');
+    ctx.fillStyle = hl;
+    ctx.beginPath(); ctx.arc(x, y, r * 1.25, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+function drawVolcanicBomb(b) {
+  ctx.save();
+  ctx.globalAlpha = b.opacity;
+  // グロー
+  const glow = ctx.createRadialGradient(b.x, b.y, 0, b.x, b.y, b.r * 2.2);
+  glow.addColorStop(0, 'rgba(255, 130, 20, 0.45)');
+  glow.addColorStop(1, 'rgba(255, 80, 0, 0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(b.x, b.y, b.r * 2.2, 0, Math.PI * 2); ctx.fill();
+  // 岩体
+  const rock = ctx.createRadialGradient(b.x - b.r*0.28, b.y - b.r*0.28, 0, b.x, b.y, b.r);
+  rock.addColorStop(0, 'rgba(210, 105, 35, 0.96)');
+  rock.addColorStop(0.6, 'rgba(105, 42, 10, 0.92)');
+  rock.addColorStop(1, 'rgba(38, 14, 4, 0.88)');
+  ctx.fillStyle = rock;
+  ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawSmokePuff(p) {
+  const progress = p.age / p.maxAge;
+  const opacity  = p.baseOpacity * (1 - progress * progress);
+  if (opacity < 0.005) return;
+  ctx.save();
+  ctx.globalAlpha = opacity;
+  const cr = p.r * (1 + progress * 2.8);
+  const sg = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, cr);
+  sg.addColorStop(0, 'rgba(145, 95, 35, 1)');
+  sg.addColorStop(0.5, 'rgba(100, 62, 20, 0.55)');
+  sg.addColorStop(1, 'rgba(70, 42, 12, 0)');
+  ctx.fillStyle = sg;
+  ctx.beginPath(); ctx.arc(p.x, p.y, cr, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function triggerEruption(s) {
+  // ランダムなカルデラから噴火
+  const [dx, dy] = IO_CALDERAS[Math.floor(Math.random() * IO_CALDERAS.length)];
+  const angle    = Math.atan2(dy, dx);
+  const ex = s.io.x + dx * s.io.r;
+  const ey = s.io.y + dy * s.io.r;
+
+  // 噴石
+  const bombs = [];
+  const N = 10 + Math.floor(Math.random() * 8);
+  for (let i = 0; i < N; i++) {
+    const a     = angle + (Math.random() - 0.5) * 1.4;
+    const speed = 2.2 + Math.random() * 2.8;
+    bombs.push({
+      x: ex, y: ey,
+      vx: Math.cos(a) * speed,
+      vy: Math.sin(a) * speed - 0.8,
+      r:  5 + Math.random() * 5,
+      age: 0, maxAge: 2.2 + Math.random() * 1.5,
+      opacity: 1,
+    });
+  }
+
+  // 噴煙
+  const smoke = [];
+  const M = 7 + Math.floor(Math.random() * 5);
+  for (let i = 0; i < M; i++) {
+    smoke.push({
+      x: ex + (Math.random() - 0.5) * 18,
+      y: ey,
+      r: 18 + Math.random() * 12,
+      vx: (Math.random() - 0.5) * 0.6,
+      vy: -(0.9 + Math.random() * 0.8),
+      age: 0, maxAge: 5 + Math.random() * 4,
+      baseOpacity: 0.13 + Math.random() * 0.09,
+    });
+  }
+
+  s.eruptions.push({ bombs, smoke });
+}
+
+// ─── Page 1: 海王星 ───────────────────────────
+const PAGE_NEPTUNE = {
+  chapter : '第一章',
+  title   : 'ダイヤモンドの雨',
+  hint    : '海王星をクリック → ダイヤ生成  /  ドラッグ → 移動',
+
+  text: `「海王星では、大気圧の影響でダイヤモンドの生成が日常的に起きているんですよ」
+
+　フィールドは手元のタブレットをスクロールしながら言った。口調は淡々としていた。まるで今日の天気を話すように。
+
+「毎年、数百万トン規模で降り注いでいる。採掘コストが回収価値を大幅に上回るので、誰も本気で回収しようとはしていない。試みた企業はいくつかあったのですが——すべて撤退しています」
+
+　エルナは窓の外を見た。それは確かに美しい星だった。濃い青、淡い青、そのあいだにある言葉にならない青。
+
+「一カラット以下の小粒がほとんどです」フィールドは続けた。「宝石としての価値は今はほとんどありませんね。大量に流通しすぎた。今では建材ですよ。外壁の充填材として」
+
+「ダイヤの壁が、安普請の代名詞です。今では」
+
+　エルナは何も言えなかった。
+
+　　＊
+
+　念のため補足しておくと、これは実際に起きていることだ。
+
+　海王星の内部では、深さ七〇〇〇キロメートルほどの地点で、メタンが超高温・超高圧によって炭素と水素に分解され、その炭素がダイヤモンドの結晶に変わって核へ向かって降り注いでいると考えられている。「ダイヤモンドの雨」と呼ばれる現象だ。
+
+　これは長らく理論上の話とされていたが、二〇一七年にSLAC国立加速器研究所がX線レーザーを使って海王星の内部環境を再現し、炭素が直接ダイヤモンドの結晶に変換されることを実験で確認した。さらに二〇二〇年にはドレスデン＝ロッセンドルフ研究所のチームが手法を改良し、炭素がダイヤモンドになりながら水素が気化する過程まで詳細に観測している。
+
+　つまり今この瞬間も、太陽系の端っこにある青い惑星の内側では、何百万カラットものダイヤモンドが雹のように降り注いでいる。
+
+　ロマンチックとか言う前に、ちょっと待ってほしい。
+
+　そのダイヤモンドが「安い」んだ。
+
+　海王星に住んでいる人々にとって、ダイヤモンドはその辺に転がっているものだ。「ダイヤの原石」という言葉は、「自称センスがいい人」を指す嫌味な表現になっている。作者はそれを「コズミックチクチク言葉」と名付けた。
+
+　そのセンスが好きだ。
+
+　価値というのは相対的なものだ。地球でダイヤモンドが高いのは、地球でダイヤモンドがほとんど産出されないからだ。でも海王星では空から降ってくる。そうなると、むしろ「レア」なものは何なのかという話になる。そして宇宙の各地では、何が「当たり前」で、何が「貴重」かがそれぞれ全然違う。`,
+
+  init(s) {
+    s.neptune  = { x: Math.round(W * 0.50), y: Math.round(H * 0.52), r: 92 };
+    s.diamonds = [];
+    s.drag     = null;
+    s.time     = 0;
+  },
+
+  update(s, dt) {
+    s.time += dt;
+    const margin = 60;
+    s.diamonds = s.diamonds.filter(d => {
+      // フェードイン
+      if (d.opacity < 1) d.opacity = Math.min(1, d.opacity + 0.022);
+      // 発射方向を維持しつつ微妙にゆらぐ
+      d.vx += (Math.random() - 0.5) * 0.06;
+      d.vy += (Math.random() - 0.5) * 0.06;
+      // 速度の大きさを初速に近づける（方向は変えない）
+      const spd = Math.sqrt(d.vx * d.vx + d.vy * d.vy);
+      if (spd > 0.01) {
+        const k = d.speed / spd;
+        d.vx = d.vx * 0.97 + d.vx * k * 0.03;
+        d.vy = d.vy * 0.97 + d.vy * k * 0.03;
+      }
+      d.x += d.vx;
+      d.y += d.vy;
+      d.angle += d.spin;
+      // 画面外に出たら削除
+      return d.x > -margin && d.x < W + margin
+          && d.y > -margin && d.y < H + margin;
+    });
+  },
+
+  getCursor(s, px, py) {
+    const { x, y, r } = s.neptune;
+    return (px - x) ** 2 + (py - y) ** 2 <= r * r
+      ? (s.drag ? 'grabbing' : 'grab')
+      : 'default';
+  },
+
+  onPointerDown(s, px, py) {
+    const { x, y, r } = s.neptune;
+    if ((px - x) ** 2 + (py - y) ** 2 <= r * r) {
+      s.drag = { ox: px - x, oy: py - y };
+    }
+  },
+
+  onPointerDrag(s, px, py) {
+    if (s.drag) { s.neptune.x = px - s.drag.ox; s.neptune.y = py - s.drag.oy; }
+  },
+
+  onPointerUp(s, px, py, wasDrag) {
+    if (!wasDrag) {
+      const { x, y, r } = s.neptune;
+      if ((px - x) ** 2 + (py - y) ** 2 <= r * r && s.diamonds.length < 20) {
+        const a     = Math.random() * Math.PI * 2;
+        const speed = 0.7 + Math.random() * 0.5;
+        s.diamonds.push({
+          x:      x + Math.cos(a) * r,
+          y:      y + Math.sin(a) * r,
+          r:      9 + Math.random() * 5,
+          vx:     Math.cos(a) * speed,
+          vy:     Math.sin(a) * speed,
+          speed,
+          angle:  Math.random() * Math.PI,
+          spin:   (Math.random() - 0.5) * 0.03,
+          opacity: 0,
+        });
+        s.drag = null;
+        return true; // イベント消費（ページ遷移しない）
+      }
+    }
+    s.drag = null;
+    return false;
+  },
+
+  getObstacles(s) { return [s.neptune, ...s.diamonds]; },
+
+  render(ctx, s) {
+    drawNeptune(s.neptune, s.time);
+    for (const d of s.diamonds) drawDiamond(d);
+  },
+};
+
+// ─── Page 3: イオ ────────────────────────────
+const PAGE_IO = {
+  chapter : '第三章',
+  title   : '溶岩ビューの物件',
+  hint    : '木星をクリック → 噴火  /  イオをドラッグ → 移動',
+
+  text: `次がイオだ。
+
+　木星の最も内側を回る衛星で、大きさは月とほぼ同じくらい。見た目はペパロニピザに例えられることがある。黄色、赤、白、黒が混ざった斑点模様で全体が覆われていて、それぞれが硫黄の化合物だ。
+
+　この衛星には四〇〇個以上の活火山がある。太陽系で最も火山活動が活発な天体だ。理由は木星の重力にある。楕円軌道を公転するイオは、木星に近いときと遠いときで受ける引力が違う。その差によって星体自体がゴムボールのように伸び縮みし、その摩擦で内部が融けている。「潮汐加熱」だ。
+
+　結果として、表面には街ひとつが入るような溶岩湖が点在し、噴煙が五〇〇キロメートルの高さまで吹き上がっている。二〇二四年に発表された研究では、この火山活動は太陽系が誕生してから四五億年間ほぼ休みなく続いているとされた。
+
+　ずっと噴いていた。ずっとだ。
+
+　エルナは資料のホロを開き、イオの写真を見た。ペパロニピザだ、と思った。そして物件の案内を読んだ。「溶岩オーシャンビュー。火山由来の天然遠赤外線暖房完備」。
+
+　暖房と言うな、と思った。これは溶岩だ。
+
+　宇宙不動産的に言うと、「温泉付き物件」どころの話ではない。星全体が溶岩なのだ。物件があるとしたら、溶岩湖に浮かぶ島に建つ耐熱構造の施設になる。眼下は煮えたぎる黄色い溶岩の海で、空には火山の噴煙が傘のように広がっている。
+
+　問題は放射線だ。イオは木星の磁気圏の内側にいるため、地表は一日あたり三六シーベルトの放射線に晒されている。人間が即死するレベルで、無人探査機でさえ着陸が困難とされている。
+
+　物件の案内として「眺望は最高です。ただし屋外には出ないでください」が成立するのがイオだ。これを売ろうとする不動産屋はちょっと頭がおかしいと思う。でも二四世紀には放射線遮蔽技術も進んでいるはずだから、「特殊シールド付き溶岩ビューの物件」として出されているのかもしれない。
+
+　もうひとつ案内に書いてあった。「木星が地平線に昇るとき、その巨大な縞模様の姿は圧倒的です」。
+
+　そうか、イオから見ると木星はそういう場所にあるのか。月よりも遥かに大きく、空の四十分の一ほどを占める縞模様の惑星が、毎日昇り、毎日沈む。そしてその重力が、今この瞬間もイオの内側を融かし続けている。`,
+
+  init(s) {
+    s.io        = { x: Math.round(W * 0.38), y: Math.round(H * 0.58), r: 72 };
+    s.jupiter   = { x: Math.round(W * 1.05), y: Math.round(H * -0.05), r: Math.round(H * 0.80) };
+    s.eruptions    = [];
+    s.drag         = null;
+    s.jupiterHover = false;
+    s.time         = 0;
+    s.nextEruption = 1.5 + Math.random() * 2; // 初回自動噴火まで
+  },
+
+  update(s, dt) {
+    s.time += dt;
+
+    // 自動噴火（2〜5秒ごとにランダム）
+    s.nextEruption -= dt;
+    if (s.nextEruption <= 0) {
+      triggerEruption(s);
+      s.nextEruption = 2 + Math.random() * 3;
+    }
+
+    for (const e of s.eruptions) {
+      for (const b of e.bombs) {
+        b.age += dt;
+        b.vy  += 0.055;     // イオの低重力（地球の18%）を模倣
+        b.x   += b.vx;
+        b.y   += b.vy;
+        b.opacity = Math.max(0, 1 - b.age / b.maxAge);
+      }
+      e.bombs = e.bombs.filter(b => b.opacity > 0.01 && b.y < H + 80);
+
+      for (const p of e.smoke) {
+        p.age += dt;
+        p.x   += p.vx;
+        p.y   += p.vy;
+      }
+      e.smoke = e.smoke.filter(p => p.age < p.maxAge);
+    }
+    s.eruptions = s.eruptions.filter(e => e.bombs.length > 0 || e.smoke.length > 0);
+  },
+
+  renderBackground(ctx, s) {
+    drawJupiterBG(s);
+  },
+
+  getCursor(s, px, py) {
+    const j = s.jupiter, io = s.io;
+    if ((px-j.x)**2 + (py-j.y)**2 <= j.r*j.r)   return 'pointer';
+    if ((px-io.x)**2 + (py-io.y)**2 <= io.r*io.r) return s.drag ? 'grabbing' : 'grab';
+    return 'default';
+  },
+
+  onPointerDown(s, px, py) {
+    const io = s.io;
+    if ((px-io.x)**2 + (py-io.y)**2 <= io.r*io.r) {
+      s.drag = { ox: px - io.x, oy: py - io.y };
+    }
+  },
+
+  onPointerDrag(s, px, py) {
+    if (s.drag) { s.io.x = px - s.drag.ox; s.io.y = py - s.drag.oy; }
+  },
+
+  onPointerUp(s, px, py, wasDrag) {
+    s.drag = null;
+    if (!wasDrag) {
+      const io = s.io;
+      if ((px-io.x)**2 + (py-io.y)**2 <= io.r*io.r) {
+        triggerEruption(s);
+        return true;
+      }
+    }
+    return false;
+  },
+
+  getObstacles(s) {
+    // 噴石のみテキスト回避（噴煙はオーバーレイなので含めない）
+    const bombs = s.eruptions.flatMap(e => e.bombs.filter(b => b.opacity > 0.12));
+    return [s.io, ...bombs];
+  },
+
+  render(ctx, s) {
+    drawIo(s.io, s.time);
+    for (const e of s.eruptions) {
+      for (const b of e.bombs) drawVolcanicBomb(b);
+    }
+    // 噴煙はテキストの上に薄く被せる
+    for (const e of s.eruptions) {
+      for (const p of e.smoke) drawSmokePuff(p);
+    }
+  },
+};
+
+// ═══════════════════════════════════════════════
+// エウロパページ用 描画・ロジック関数
+// ═══════════════════════════════════════════════
+
+const EUROPA_VENT_POS    = [[0.18,0.60],[-0.30,0.70],[0.50,0.52],[-0.08,0.74],[0.35,0.62]];
+const WATER_PER_PARTICLE = 0.8;
+const DRAIN_RATE_WATER   = 2.0;  // px/sec
+const MAX_WATER_LEVEL    = 145;
+
+function drawEuropa(eu, time) {
+  const { x, y, r } = eu;
+  // 外輝（氷の青白い光）
+  const glow = ctx.createRadialGradient(x, y, r*0.8, x, y, r*1.75);
+  glow.addColorStop(0, 'rgba(180,225,255,0.16)'); glow.addColorStop(1,'rgba(180,225,255,0)');
+  ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(x,y,r*1.75,0,Math.PI*2); ctx.fill();
+
+  ctx.save(); ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.clip();
+  // 氷ベース
+  const base = ctx.createRadialGradient(x-r*0.15,y-r*0.15,0,x+r*0.05,y+r*0.05,r);
+  base.addColorStop(0,   'rgba(252,255,255,1)');  base.addColorStop(0.35,'rgba(236,248,255,1)');
+  base.addColorStop(0.72,'rgba(205,232,250,1)');  base.addColorStop(1,   'rgba(168,208,238,1)');
+  ctx.fillStyle = base; ctx.fillRect(x-r,y-r,r*2,r*2);
+
+  // 赤茶色の亀裂（lineae）
+  const cracks = [
+    [[-0.85,-0.08],[-0.44,0.16],[-0.08,0.28],[0.32,0.42],[0.72,0.52]],
+    [[ 0.62,-0.72],[ 0.22,-0.36],[-0.04,0.02],[-0.28,0.48]],
+    [[-0.18,-0.82],[ 0.12,-0.46],[ 0.38,-0.08],[0.58,0.32]],
+    [[-0.72, 0.38],[-0.35, 0.52],[ 0.12,0.62],[0.52,0.66]],
+    [[-0.48,-0.52],[-0.22,-0.24],[ 0.08,0.06],[0.42,0.22]],
+    [[ 0.18,-0.60],[ 0.44,-0.28],[0.62,0.12]],
+    [[-0.62, 0.12],[-0.28, 0.32],[0.08,0.52]],
+  ];
+  ctx.strokeStyle = 'rgba(138,78,42,0.62)'; ctx.lineWidth = 1.6;
+  for (const ck of cracks) {
+    ctx.beginPath(); ctx.moveTo(x+ck[0][0]*r, y+ck[0][1]*r);
+    for (const [cx,cy] of ck.slice(1)) ctx.lineTo(x+cx*r, y+cy*r);
+    ctx.stroke();
+  }
+  ctx.strokeStyle = 'rgba(138,78,42,0.30)'; ctx.lineWidth = 0.8;
+  for (const ck of [[[ 0.28,0.48],[0.55,0.62],[0.76,0.46]],[[-0.55,-0.40],[-0.18,-0.58],[0.15,-0.72]]]) {
+    ctx.beginPath(); ctx.moveTo(x+ck[0][0]*r, y+ck[0][1]*r);
+    for (const [cx,cy] of ck.slice(1)) ctx.lineTo(x+cx*r, y+cy*r);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // ハイライト
+  const sp = ctx.createRadialGradient(x-r*0.30,y-r*0.36,0,x-r*0.30,y-r*0.36,r*0.52);
+  sp.addColorStop(0,'rgba(255,255,255,0.72)'); sp.addColorStop(1,'rgba(255,255,255,0)');
+  ctx.fillStyle = sp; ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.fill();
+}
+
+function drawHydroParticle(p) {
+  ctx.save(); ctx.globalAlpha = p.opacity;
+  const g = ctx.createRadialGradient(p.x,p.y,0,p.x,p.y,p.r*2.2);
+  g.addColorStop(0,'rgba(110,215,230,0.92)'); g.addColorStop(0.5,'rgba(65,175,195,0.55)'); g.addColorStop(1,'rgba(42,145,172,0)');
+  ctx.fillStyle=g; ctx.beginPath(); ctx.arc(p.x,p.y,p.r*2.2,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='rgba(195,248,255,0.82)'; ctx.beginPath(); ctx.arc(p.x,p.y,p.r*0.44,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+function drawWaterPool(s) {
+  const level = s.waterLevel;
+  if (level < 1) return;
+  const waterY = H - MB - level;
+  ctx.save();
+  const grad = ctx.createLinearGradient(0, waterY, 0, H-MB);
+  grad.addColorStop(0,    'rgba(18,82,148,0)');
+  grad.addColorStop(0.10, 'rgba(18,82,148,0.22)');
+  grad.addColorStop(0.55, 'rgba(12,62,118,0.40)');
+  grad.addColorStop(1,    'rgba(8, 48, 98, 0.58)');
+  ctx.fillStyle = grad; ctx.fillRect(0, waterY, W, H-MB-waterY);
+  // 水面波紋
+  ctx.strokeStyle = 'rgba(105,195,248,0.38)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, waterY);
+  for (let xi=0; xi<=W; xi+=5) ctx.lineTo(xi, waterY + Math.sin(xi*0.042+s.time*2.6)*2.8);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawTubeWorm(w, time) {
+  ctx.save(); ctx.globalAlpha = w.opacity;
+  const sway = Math.sin(time*1.5+w.phase)*9;
+  const tipX = w.x+sway, tipY = w.y-w.height;
+  ctx.strokeStyle='rgba(95,60,30,0.92)'; ctx.lineWidth=5; ctx.lineCap='round';
+  ctx.beginPath(); ctx.moveTo(w.x,w.y);
+  ctx.quadraticCurveTo(w.x+sway*0.5,w.y-w.height*0.55,tipX,tipY); ctx.stroke();
+  for (let i=0; i<10; i++) {
+    const a=i/10*Math.PI*2, len=10+4*Math.sin(time*2.2+i), sw=Math.sin(time*1.8+i*0.9)*0.35;
+    ctx.strokeStyle=`rgba(205,58,58,${0.50+0.32*Math.sin(time*2.4+i)})`; ctx.lineWidth=1.5;
+    ctx.beginPath(); ctx.moveTo(tipX,tipY);
+    ctx.lineTo(tipX+Math.cos(a+sw)*len, tipY+Math.sin(a+sw)*len); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawShrimp(sh, time) {
+  ctx.save(); ctx.globalAlpha = sh.opacity;
+  ctx.translate(sh.x, sh.y); ctx.scale(sh.vx>=0?1:-1,1);
+  const r=sh.r, legW=Math.sin(time*8+sh.phase)*2.5;
+  const bg=ctx.createLinearGradient(-r,0,r,0);
+  bg.addColorStop(0,'rgba(218,140,88,0.88)'); bg.addColorStop(0.5,'rgba(245,172,115,0.92)'); bg.addColorStop(1,'rgba(212,128,82,0.88)');
+  ctx.fillStyle=bg; ctx.beginPath(); ctx.ellipse(0,0,r,r*0.40,0,0,Math.PI*2); ctx.fill();
+  for (let i=1;i<=3;i++) {
+    ctx.fillStyle=`rgba(198,112,72,${0.72-i*0.12})`;
+    ctx.beginPath(); ctx.ellipse(-r*0.5-i*r*0.20,legW*0.3*i,r*0.22,r*0.30,0,0,Math.PI*2); ctx.fill();
+  }
+  ctx.strokeStyle='rgba(205,125,75,0.52)'; ctx.lineWidth=0.9;
+  ctx.beginPath();
+  ctx.moveTo(r*0.68,-r*0.08); ctx.lineTo(r*0.68+14,-r*0.55+legW);
+  ctx.moveTo(r*0.68,0.05);    ctx.lineTo(r*0.68+12, r*0.42+legW);
+  ctx.stroke();
+  ctx.fillStyle='rgba(28,8,8,0.88)'; ctx.beginPath(); ctx.arc(r*0.65,-r*0.14,r*0.12,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+function triggerVent(s) {
+  const [dx,dy] = EUROPA_VENT_POS[Math.floor(Math.random()*EUROPA_VENT_POS.length)];
+  const ex = s.europa.x+dx*s.europa.r, ey = s.europa.y+dy*s.europa.r;
+  const upAngle = Math.atan2(dy,dx);
+  const particles = [];
+  const N = 12+Math.floor(Math.random()*9);
+  for (let i=0;i<N;i++) {
+    const a=upAngle+(Math.random()-0.5)*0.95, speed=2.2+Math.random()*2.5;
+    particles.push({ x:ex, y:ey, vx:Math.cos(a)*speed, vy:Math.sin(a)*speed,
+      r:3+Math.random()*3, age:0, maxAge:4.5+Math.random()*2, opacity:0.9, settled:false });
+  }
+  s.vents.push({ particles });
+}
+
+function spawnCreature(s) {
+  const waterSurface = H-MB-s.waterLevel;
+  if (Math.random()<0.38) {
+    s.creatures.push({ type:'tubeworm',
+      x: MX+20+Math.random()*(W-2*MX-40), y: H-MB,
+      r:12, height:34+Math.random()*32, phase:Math.random()*Math.PI*2,
+      opacity:0, age:0, maxAge:18+Math.random()*12 });
+  } else {
+    const fromLeft=Math.random()<0.5, speed=0.65+Math.random()*0.55;
+    const swimY=waterSurface+s.waterLevel*(0.18+Math.random()*0.60);
+    s.creatures.push({ type:'shrimp',
+      x: fromLeft?MX-20:W-MX+20, y: swimY,
+      vx: (fromLeft?1:-1)*speed, vy:(Math.random()-0.5)*0.25,
+      r:10+Math.random()*6, phase:Math.random()*Math.PI*2,
+      opacity:0, age:0, maxAge:12+Math.random()*8 });
+  }
+}
+
+// ─── Page 4: エウロパ ─────────────────────────
+const PAGE_EUROPA = {
+  chapter : '第四章',
+  title   : '氷の下の海',
+  hint    : 'クリックで熱水噴出  /  エウロパをドラッグで移動',
+
+  text: `一方で、イオのすぐ外側を回るエウロパは、全く違うタイプの物件だ。
+
+　エウロパの表面は厚い氷で覆われている。その下に地球の全海水のおよそ二倍もの塩水の海があると考えられている。表面の氷には無数の亀裂が走っていて、それは氷の地殻が木星の潮汐力で引き伸ばされ、割れたものだ。上空から見ると、赤茶色の細い亀裂が白い球面を不規則に彩っている。
+
+　この地下海には、海底から熱水が噴き出す「熱水噴出孔」があるかもしれない。地球の深海底にある熱水噴出孔の周辺には、太陽光が届かないにもかかわらず、チューブワームやエビが生息する独自の生態系がある。エウロパの地下海に同じような環境があるなら、生命が存在する可能性がある。二〇二四年にNASAが打ち上げた「エウロパ・クリッパー」は、二〇三〇年に木星に到達してエウロパを調査する予定だ。
+
+　宇宙不動産的に言うと、エウロパの物件は「完全地下物件」になる。表面には住めない。氷と放射線があるからだ。氷を掘り抜いて、地下海の中に居住区を作る形だ。窓の外は塩水の海で、運がいいと深海の熱水噴出孔が見える。場合によっては地球外生命体も泳いでいるかもしれない。
+
+「海底物件、未確認生物出没の可能性あり」という告知義務がどうなるのかを考えると笑える。地球の不動産だったら事故物件に近い扱いだが、エウロパでは「生命の痕跡」が逆に最大の売り文句になるはずだ。
+
+「地球外生命が隣に住んでるかもしれません、唯一無二のロケーション」
+
+　そういう物件広告が成立する。地球では事故、宇宙では奇跡。価値というのは本当に場所によって変わる。`,
+
+  init(s) {
+    s.europa       = { x:Math.round(W*0.60), y:Math.round(H*0.40), r:80 };
+    s.vents        = [];
+    s.waterLevel   = 0;
+    s.creatures    = [];
+    s.drag         = null;
+    s.time         = 0;
+    s.nextVent     = 2.0+Math.random()*2.5;
+    s.nextCreature = 6+Math.random()*4;
+  },
+
+  update(s, dt) {
+    s.time += dt;
+    s.nextVent -= dt;
+    if (s.nextVent<=0) { triggerVent(s); s.nextVent=2.5+Math.random()*3; }
+
+    s.waterLevel = Math.max(0, s.waterLevel - DRAIN_RATE_WATER*dt);
+    const floorY = H-MB;
+
+    for (const vent of s.vents) {
+      for (const p of vent.particles) {
+        if (p.settled) continue;
+        p.age+=dt; p.vy+=0.042; p.x+=p.vx; p.y+=p.vy;
+        p.opacity = Math.max(0, 1-p.age/p.maxAge);
+        if (p.y>=floorY) {
+          p.settled=true;
+          s.waterLevel=Math.min(MAX_WATER_LEVEL, s.waterLevel+WATER_PER_PARTICLE);
+        }
+      }
+      vent.particles = vent.particles.filter(p=>!p.settled && p.age<p.maxAge && p.x>-60 && p.x<W+60);
+    }
+    s.vents = s.vents.filter(v=>v.particles.length>0);
+
+    const waterSurface = floorY-s.waterLevel;
+    s.nextCreature -= dt;
+    if (s.nextCreature<=0 && s.waterLevel>38 && s.creatures.length<7) {
+      spawnCreature(s); s.nextCreature=4+Math.random()*6;
+    }
+    for (const c of s.creatures) {
+      c.age+=dt;
+      if (c.opacity<1) c.opacity=Math.min(1,c.opacity+0.018);
+      if (c.type==='shrimp') {
+        c.x+=c.vx;
+        c.y+=Math.sin(s.time*3+c.phase)*0.28;
+        c.y=Math.max(waterSurface+c.r, Math.min(floorY-c.r, c.y));
+      }
+    }
+    s.creatures=s.creatures.filter(c=>
+      c.age<c.maxAge && (c.type==='tubeworm' || (c.x>-80&&c.x<W+80))
+    );
+  },
+
+  getCursor(s,px,py) {
+    const{x,y,r}=s.europa;
+    return (px-x)**2+(py-y)**2<=r*r?(s.drag?'grabbing':'grab'):'default';
+  },
+  onPointerDown(s,px,py) {
+    const{x,y,r}=s.europa;
+    if((px-x)**2+(py-y)**2<=r*r) s.drag={ox:px-x,oy:py-y};
+  },
+  onPointerDrag(s,px,py) { if(s.drag){s.europa.x=px-s.drag.ox;s.europa.y=py-s.drag.oy;} },
+  onPointerUp(s,px,py,wasDrag) {
+    s.drag=null;
+    if(!wasDrag){
+      const{x,y,r}=s.europa;
+      if((px-x)**2+(py-y)**2<=r*r){triggerVent(s);return true;}
+    }
+    return false;
+  },
+
+  getObstacles(s) {
+    const particles = s.vents.flatMap(v=>v.particles.filter(p=>!p.settled&&p.opacity>0.12));
+    const creatObs  = s.creatures.map(c=>({
+      x: c.x,
+      y: c.type==='tubeworm' ? c.y-c.height : c.y,
+      r: c.r,
+    }));
+    return [s.europa, ...particles, ...creatObs];
+  },
+
+  render(ctx, s) {
+    drawWaterPool(s);                           // 水たまり（テキスト上に薄く）
+    drawEuropa(s.europa, s.time);
+    for(const vent of s.vents)
+      for(const p of vent.particles) drawHydroParticle(p);
+    for(const c of s.creatures)
+      c.type==='tubeworm' ? drawTubeWorm(c,s.time) : drawShrimp(c,s.time);
+  },
+};
+
+// ═══════════════════════════════════════════════
+// タイタンページ用 描画・ロジック関数
+// ═══════════════════════════════════════════════
+
+function drawTitanBackground(s) {
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0,    '#2A0D00');
+  sky.addColorStop(0.20, '#6B2508');
+  sky.addColorStop(0.50, '#B84C15');
+  sky.addColorStop(0.78, '#D97838');
+  sky.addColorStop(1,    '#7A3510');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, W, H);
+
+  // 土星（スモッグ越しにうっすら）
+  const sx = W*0.76, sy = H*0.20, sr = 46;
+  ctx.save();
+  ctx.globalAlpha = 0.18;
+  const sg = ctx.createRadialGradient(sx-sr*0.2, sy-sr*0.25, 0, sx, sy, sr);
+  sg.addColorStop(0, '#F5E0A0'); sg.addColorStop(1, '#C8940A');
+  ctx.fillStyle = sg; ctx.beginPath(); ctx.arc(sx, sy, sr, 0, Math.PI*2); ctx.fill();
+  ctx.strokeStyle = '#D4A030'; ctx.lineWidth = 7;
+  ctx.beginPath(); ctx.ellipse(sx, sy, sr*2.2, sr*0.38, -0.12, 0, Math.PI*2); ctx.stroke();
+  ctx.restore();
+
+  // スモッグ層
+  for (let i = 0; i < 5; i++) {
+    const yy = H*(0.10 + i*0.17) + Math.sin(s.time*0.05 + i*1.8)*10;
+    const hz = ctx.createLinearGradient(0, yy-35, 0, yy+35);
+    hz.addColorStop(0, 'rgba(160,60,5,0)'); hz.addColorStop(0.5,'rgba(160,60,5,0.09)'); hz.addColorStop(1,'rgba(160,60,5,0)');
+    ctx.fillStyle = hz; ctx.fillRect(0, yy-35, W, 70);
+  }
+}
+
+function drawTitan(titan, time) {
+  const { x, y, r } = titan;
+  const glow = ctx.createRadialGradient(x, y, r*0.75, x, y, r*1.65);
+  glow.addColorStop(0, 'rgba(220,120,20,0.22)'); glow.addColorStop(1, 'rgba(220,120,20,0)');
+  ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(x, y, r*1.65, 0, Math.PI*2); ctx.fill();
+
+  ctx.save(); ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI*2); ctx.clip();
+  const base = ctx.createRadialGradient(x-r*0.18, y-r*0.22, 0, x+r*0.05, y+r*0.05, r);
+  base.addColorStop(0,    '#FFD080'); base.addColorStop(0.35, '#E89030');
+  base.addColorStop(0.70, '#C06018'); base.addColorStop(1,    '#7A3008');
+  ctx.fillStyle = base; ctx.fillRect(x-r, y-r, r*2, r*2);
+
+  // 大気帯
+  for (const [dy, hw, col] of [[0.28,0.07,'rgba(180,70,10,0.10)'],[-0.06,0.055,'rgba(140,50,5,0.08)'],[0.52,0.05,'rgba(200,90,15,0.09)']]) {
+    const by = y + r*dy;
+    const bg = ctx.createLinearGradient(0,by-r*hw,0,by+r*hw);
+    bg.addColorStop(0,'rgba(0,0,0,0)'); bg.addColorStop(0.5,col); bg.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle=bg; ctx.fillRect(x-r,by-r*hw,r*2,r*hw*2);
+  }
+  ctx.restore();
+
+  ctx.save(); ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI*2); ctx.clip();
+  const hl = ctx.createRadialGradient(x-r*0.28, y-r*0.32, 0, x-r*0.28, y-r*0.32, r*0.65);
+  hl.addColorStop(0,'rgba(255,230,140,0.32)'); hl.addColorStop(1,'rgba(255,230,140,0)');
+  ctx.fillStyle=hl; ctx.fillRect(x-r,y-r,r*2,r*2);
+  ctx.restore();
+}
+
+function drawPerson(p, time) {
+  const { x, y, h, state, walkPhase, flapPhase } = p;
+  const headR   = h * 0.15;
+  const torsoH  = h * 0.28;
+  const armL    = h * 0.24;
+  const legL    = h * 0.34;
+  const headY   = y - h + headR;
+  const shdY    = headY + headR * 1.2;
+  const hipY    = shdY + torsoH;
+
+  ctx.save();
+  ctx.strokeStyle = '#1A0800'; ctx.fillStyle = '#1A0800';
+  ctx.lineWidth = 2.2; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+
+  ctx.beginPath(); ctx.arc(x, headY, headR, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(x, shdY); ctx.lineTo(x, hipY); ctx.stroke();
+
+  if (state === 'walking') {
+    const wa = Math.sin(walkPhase * Math.PI * 2);
+    ctx.beginPath(); ctx.moveTo(x, shdY+torsoH*0.15);
+    ctx.lineTo(x - armL*0.6 + wa*armL*0.35, shdY+torsoH*0.15+armL*0.55); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x, shdY+torsoH*0.15);
+    ctx.lineTo(x + armL*0.6 - wa*armL*0.35, shdY+torsoH*0.15+armL*0.55); ctx.stroke();
+    const la = wa * 0.42;
+    ctx.beginPath(); ctx.moveTo(x, hipY);
+    ctx.lineTo(x - Math.sin(la)*legL, hipY + Math.cos(Math.abs(la))*legL*0.7); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x, hipY);
+    ctx.lineTo(x + Math.sin(la)*legL, hipY + Math.cos(Math.abs(la))*legL*0.7); ctx.stroke();
+  } else {
+    const fa   = Math.sin(flapPhase * Math.PI * 2);
+    const armUp = -armL * (0.5 + fa * 0.45);
+    ctx.beginPath(); ctx.moveTo(x, shdY+torsoH*0.1);
+    ctx.lineTo(x - armL*0.9, shdY+torsoH*0.1+armUp); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x, shdY+torsoH*0.1);
+    ctx.lineTo(x + armL*0.9, shdY+torsoH*0.1+armUp); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x, hipY);
+    ctx.lineTo(x - legL*0.28, hipY + legL*0.5); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x, hipY);
+    ctx.lineTo(x + legL*0.28, hipY + legL*0.5); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function spawnPerson(s) {
+  const h = 34 + Math.random() * 16;
+  const fromLeft = Math.random() < 0.5;
+  const spd = 22 + Math.random() * 18;
+  s.persons.push({
+    x: fromLeft ? -20 : W + 20,
+    y: H - MB - 2,
+    h, vx: fromLeft ? spd : -spd, vy: 0,
+    state: 'walking', walkPhase: Math.random(), flapPhase: 0,
+    r: h * 0.30,
+  });
+}
+
+// ─── Page 5: タイタン ─────────────────────────
+const PAGE_TITAN = {
+  chapter : '第五章',
+  title   : 'メタンの川沿い物件',
+  hint    : '人をクリック → 飛び立つ  /  タイタンをドラッグ → 移動',
+
+  text: `次がタイタンだ。
+
+　土星最大の衛星で、直径は水星よりも大きい。太陽系の衛星の中で唯一、濃い大気を持っている。大気の組成は窒素とメタンだ。地表温度はマイナス一八〇度。
+
+　そこにメタンの雨が降る。メタンの川が流れる。メタンの海がある。最大の海「クラーケン海」の深さは一〇〇メートルから三〇〇メートルとされていて、NASAはかつて潜水艦型の探査機を送り込む構想を練ったことがある。
+
+　砂丘もある。ただしその砂は岩が砕けてできたものではない。二〇二三年の研究によれば、大気中の有機物エアロゾルがメタンの雨で固まって成長したものだという。岩石が崩れて砂になるのではなく、大気から砂が生まれる星だ。
+
+　そして、空が見えない。
+
+　大気の上層部では窒素とメタンが光化学反応を起こして有機物を生み出し続けていて、それがオレンジ色のスモッグとして惑星全体を包んでいる。タイタンの地表から空を見上げても、星空は見えない。永遠にオレンジの空だ。土星でさえかすんで見える。
+
+　宇宙不動産的に考えると、タイタンは「気候がある星」だ。雨が降って、川が流れて、海がある。地球と同じ水循環を、メタンでやっている。
+
+　そしてもうひとつ。重力が地球の一四パーセントしかない。なのに大気が濃い。
+
+　これが組み合わさると、試算上は人間が羽ばたくだけで空を飛べる。揚力が十分に得られるのだ。羽根を付けた人間がオレンジの空を飛ぶ星。二四世紀の宇宙不動産には「徒歩圏内に川、周辺は人力飛行エリア」という物件が普通に存在するかもしれない。
+
+　エルナは資料に目を落とした。「川沿い好立地、ただし川の中身はメタンです」。
+
+　川沿いに憧れる気持ちにつけ込む不動産屋がいるとしたら、タイタンにはそれが成立してしまう。川はある。流れている。ただし触れると危険で、飲んだら死ぬ。
+
+　でも飛べる。
+
+　そのことをエルナはなんとなく気に入っていた。外に出るには宇宙服が要って、息もできなくて、空には星も見えない。それでも、ここでは人間が自分の力で空に浮かべる。オレンジの霧の中を、羽ばたきながら。`,
+
+  init(s) {
+    s.titan     = { x: Math.round(W*0.38), y: Math.round(H*0.52), r: 78 };
+    s.drag      = null;
+    s.persons   = [];
+    s.nextSpawn = 1.0 + Math.random()*2.0;
+    s.time      = 0;
+  },
+
+  update(s, dt) {
+    s.time += dt;
+    s.nextSpawn -= dt;
+    if (s.nextSpawn <= 0) { spawnPerson(s); s.nextSpawn = 3.0 + Math.random()*4.0; }
+
+    for (const p of s.persons) {
+      if (p.state === 'walking') {
+        p.x += p.vx * dt;
+        p.walkPhase = (p.walkPhase + dt*1.8) % 1;
+      } else {
+        p.vy -= 55 * dt;
+        p.x  += p.vx * dt * 0.4;
+        p.y  += p.vy * dt;
+        p.flapPhase = (p.flapPhase + dt*4.0) % 1;
+      }
+    }
+    s.persons = s.persons.filter(p => p.x > -60 && p.x < W+60 && p.y > -p.h-20);
+  },
+
+  renderBackground(ctx, s) { drawTitanBackground(s); },
+
+  getCursor(s, px, py) {
+    const t = s.titan;
+    if ((px-t.x)**2+(py-t.y)**2 <= t.r*t.r) return s.drag ? 'grabbing' : 'grab';
+    for (const p of s.persons)
+      if (p.state==='walking' && Math.abs(px-p.x)<p.h*0.4 && Math.abs(py-(p.y-p.h*0.5))<p.h*0.6)
+        return 'pointer';
+    return 'default';
+  },
+
+  onPointerDown(s, px, py) {
+    const t = s.titan;
+    if ((px-t.x)**2+(py-t.y)**2 <= t.r*t.r) s.drag = { ox: px-t.x, oy: py-t.y };
+  },
+
+  onPointerDrag(s, px, py) { if (s.drag) { s.titan.x = px-s.drag.ox; s.titan.y = py-s.drag.oy; } },
+
+  onPointerUp(s, px, py, wasDrag) {
+    s.drag = null;
+    if (!wasDrag) {
+      for (const p of s.persons) {
+        if (p.state==='walking' && Math.abs(px-p.x)<p.h*0.4 && Math.abs(py-(p.y-p.h*0.5))<p.h*0.6) {
+          p.state = 'flying'; p.vy = -18; return true;
+        }
+      }
+    }
+    return false;
+  },
+
+  getObstacles(s) {
+    const flyObs = s.persons.filter(p => p.state==='flying')
+      .map(p => ({ x: p.x, y: p.y-p.h*0.5, r: p.r }));
+    return [s.titan, ...flyObs];
+  },
+
+  render(ctx, s) {
+    drawTitan(s.titan, s.time);
+    for (const p of s.persons) drawPerson(p, s.time);
+  },
+};
+
+// ═══════════════════════════════════════════════
+// エンケラドゥスページ用 描画・ロジック関数
+// ═══════════════════════════════════════════════
+
+function drawSaturnEnce(s) {
+  const sx = s.saturn.x, sy = s.saturn.y, sr = s.saturn.r;
+
+  // Eリング（エンケラドゥスの水が作る薄い輪）
+  ctx.save();
+  ctx.globalAlpha = 0.10 + s.eRingOpacity * 0.20;
+  ctx.strokeStyle = 'rgba(160,220,255,1)';
+  ctx.lineWidth = 8;
+  ctx.beginPath(); ctx.ellipse(sx, sy, sr*3.0, sr*0.54, -0.10, 0, Math.PI*2); ctx.stroke();
+  ctx.restore();
+
+  const ringGrad = ctx.createLinearGradient(sx-sr*2.6, sy, sx+sr*2.6, sy);
+  ringGrad.addColorStop(0,    'rgba(200,170,100,0)');
+  ringGrad.addColorStop(0.12, 'rgba(215,185,115,0.75)');
+  ringGrad.addColorStop(0.42, 'rgba(240,205,135,0.55)');
+  ringGrad.addColorStop(0.58, 'rgba(240,205,135,0.55)');
+  ringGrad.addColorStop(0.88, 'rgba(215,185,115,0.75)');
+  ringGrad.addColorStop(1,    'rgba(200,170,100,0)');
+
+  // リング後半（惑星の裏側）
+  ctx.save();
+  for (let i = 0; i < 4; i++) {
+    ctx.strokeStyle = ringGrad; ctx.lineWidth = 3.5 - i*0.5;
+    ctx.beginPath();
+    ctx.ellipse(sx, sy, sr*(1.65+i*0.26), sr*(0.30+i*0.04), -0.10, Math.PI, 2*Math.PI);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // 土星本体
+  ctx.save();
+  const sbase = ctx.createRadialGradient(sx-sr*0.18, sy-sr*0.22, 0, sx+sr*0.05, sy+sr*0.05, sr);
+  sbase.addColorStop(0,'#F5E0A0'); sbase.addColorStop(0.32,'#E8C870');
+  sbase.addColorStop(0.68,'#C8A040'); sbase.addColorStop(1,'#8A6010');
+  ctx.fillStyle = sbase; ctx.beginPath(); ctx.arc(sx, sy, sr, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(sx, sy, sr, 0, Math.PI*2); ctx.clip();
+  for (const [dy, hw, col] of [
+    [-0.14,0.06,'rgba(180,140,50,0.15)'],[0.12,0.05,'rgba(160,120,40,0.12)'],[0.32,0.07,'rgba(200,160,60,0.10)'],
+  ]) {
+    const by = sy+sr*dy;
+    const bg = ctx.createLinearGradient(0,by-sr*hw,0,by+sr*hw);
+    bg.addColorStop(0,'rgba(0,0,0,0)'); bg.addColorStop(0.5,col); bg.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle=bg; ctx.fillRect(sx-sr,by-sr*hw,sr*2,sr*hw*2);
+  }
+  const hl2 = ctx.createRadialGradient(sx-sr*0.28,sy-sr*0.32,0,sx-sr*0.28,sy-sr*0.32,sr*0.65);
+  hl2.addColorStop(0,'rgba(255,245,200,0.30)'); hl2.addColorStop(1,'rgba(255,245,200,0)');
+  ctx.fillStyle=hl2; ctx.fillRect(sx-sr,sy-sr,sr*2,sr*2);
+  ctx.restore();
+
+  // リング前半（惑星の手前側）
+  ctx.save();
+  for (let i = 0; i < 4; i++) {
+    ctx.strokeStyle = ringGrad; ctx.lineWidth = 3.5 - i*0.5;
+    ctx.beginPath();
+    ctx.ellipse(sx, sy, sr*(1.65+i*0.26), sr*(0.30+i*0.04), -0.10, 0, Math.PI);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawEnceladus(enc, time) {
+  const { x, y, r } = enc;
+  const glow = ctx.createRadialGradient(x, y, r*0.65, x, y, r*1.85);
+  glow.addColorStop(0,'rgba(180,230,255,0.22)'); glow.addColorStop(1,'rgba(180,230,255,0)');
+  ctx.fillStyle=glow; ctx.beginPath(); ctx.arc(x,y,r*1.85,0,Math.PI*2); ctx.fill();
+
+  ctx.save(); ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.clip();
+  const base = ctx.createRadialGradient(x-r*0.18,y-r*0.22,0,x+r*0.04,y+r*0.04,r);
+  base.addColorStop(0,'#FFFFFF'); base.addColorStop(0.38,'#EEF6FF');
+  base.addColorStop(0.72,'#C5E2F5'); base.addColorStop(1,'#88BAD8');
+  ctx.fillStyle=base; ctx.fillRect(x-r,y-r,r*2,r*2);
+
+  // タイガーストライプ（南極の亀裂）
+  ctx.strokeStyle='rgba(155,75,35,0.55)'; ctx.lineWidth=1.4; ctx.lineCap='round';
+  for (const [ax,ay,bx,by2,cx2,cy2] of [
+    [-0.08,0.58, 0.06,0.78,-0.04,0.95],[-0.24,0.52,-0.16,0.72,-0.10,0.90],
+    [ 0.16,0.55, 0.22,0.76, 0.12,0.93],[ 0.04,0.48, 0.00,0.68, 0.05,0.86],
+  ]) {
+    ctx.beginPath(); ctx.moveTo(x+ax*r,y+ay*r);
+    ctx.quadraticCurveTo(x+bx*r,y+by2*r,x+cx2*r,y+cy2*r); ctx.stroke();
+  }
+  ctx.restore();
+
+  // 南極グロウ
+  const pulse = 0.5+0.5*Math.sin(time*2.5);
+  const vg = ctx.createRadialGradient(x,y+r*0.80,0,x,y+r*0.80,r*0.55);
+  vg.addColorStop(0,`rgba(120,255,180,${0.10+pulse*0.14})`); vg.addColorStop(1,'rgba(120,255,180,0)');
+  ctx.fillStyle=vg; ctx.beginPath(); ctx.arc(x,y+r*0.80,r*0.55,0,Math.PI*2); ctx.fill();
+
+  ctx.save(); ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.clip();
+  const hlE = ctx.createRadialGradient(x-r*0.28,y-r*0.33,0,x-r*0.28,y-r*0.33,r*0.6);
+  hlE.addColorStop(0,'rgba(255,255,255,0.45)'); hlE.addColorStop(1,'rgba(255,255,255,0)');
+  ctx.fillStyle=hlE; ctx.fillRect(x-r,y-r,r*2,r*2);
+  ctx.restore();
+}
+
+function drawGeyserParticle(p) {
+  if (p.opacity < 0.01) return;
+  ctx.save(); ctx.globalAlpha = p.opacity;
+  const col = p.organic ? '100,235,155' : '190,230,255';
+  const pg = ctx.createRadialGradient(p.x,p.y,0,p.x,p.y,p.r*3);
+  pg.addColorStop(0,`rgba(${col},0.85)`); pg.addColorStop(1,'rgba(80,160,200,0)');
+  ctx.fillStyle=pg; ctx.beginPath(); ctx.arc(p.x,p.y,p.r*3,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle = p.organic ? 'rgba(160,255,190,0.9)' : 'rgba(215,240,255,0.9)';
+  ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+function drawTownEnce(s) {
+  const gy = H - MB;
+  ctx.fillStyle = '#080C14'; ctx.fillRect(0, gy, W, MB);
+
+  // 建物シルエット
+  ctx.fillStyle = '#0B1018';
+  for (const [xr,wr,h] of [[0.04,0.08,32],[0.14,0.06,48],[0.22,0.07,38],[0.70,0.07,42],[0.80,0.06,34],[0.90,0.08,28]])
+    ctx.fillRect(xr*W, gy-h, wr*W, h);
+
+  // 屋台3つ
+  const stallData = [
+    [W*0.35, '有機物入り宇宙水', '¥280/L'],
+    [W*0.46, '生命反応？あり',   '要確認'],
+    [W*0.57, '南極直噴',         '源泉かけ流し'],
+  ];
+  for (const [stX, l1, l2] of stallData) {
+    const sw=40, sh=18, legH=16, stY=gy-sh-legH;
+    ctx.fillStyle='#18304A';
+    ctx.beginPath();
+    ctx.moveTo(stX-sw*0.6,stY); ctx.lineTo(stX+sw*0.6,stY);
+    ctx.lineTo(stX+sw*0.5,stY-sh*0.9); ctx.lineTo(stX-sw*0.5,stY-sh*0.9);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle='#102030'; ctx.fillRect(stX-sw*0.5,stY,sw,sh*0.4);
+    ctx.fillRect(stX-sw*0.42,stY+sh*0.4,3,legH);
+    ctx.fillRect(stX+sw*0.42-3,stY+sh*0.4,3,legH);
+    ctx.save(); ctx.font='7px monospace'; ctx.fillStyle='rgba(90,220,145,0.80)'; ctx.textAlign='center';
+    ctx.fillText(l1, stX, stY-sh*0.55); ctx.fillText(l2, stX, stY-sh*0.10);
+    ctx.restore();
+  }
+
+  // 収集タンク
+  const tx=W*0.83, tw=48, maxTH=72, tBot=gy-4, tTop=tBot-maxTH;
+  ctx.strokeStyle='#253545'; ctx.lineWidth=2; ctx.strokeRect(tx-tw*0.5,tTop,tw,maxTH);
+  const wl=Math.min(maxTH-3, s.townWater*0.48);
+  if (wl>0) {
+    const wg2=ctx.createLinearGradient(0,tBot-wl,0,tBot);
+    wg2.addColorStop(0,'rgba(35,155,85,0.62)'); wg2.addColorStop(1,'rgba(18,95,55,0.82)');
+    ctx.fillStyle=wg2; ctx.fillRect(tx-tw*0.5+1,tBot-wl,tw-2,wl);
+    ctx.fillStyle='rgba(70,210,120,0.50)';
+    for (let j=0;j<4;j++){ctx.beginPath();ctx.arc(tx-tw*0.3+j*tw*0.18,tBot-wl+3,1.5,0,Math.PI*2);ctx.fill();}
+  }
+  ctx.save(); ctx.font='8px monospace'; ctx.fillStyle='rgba(90,210,140,0.75)'; ctx.textAlign='center';
+  ctx.fillText('貯水タンク', tx, tTop-14); ctx.fillText('生命反応 要確認', tx, tTop-5);
+  ctx.restore();
+}
+
+function triggerGeyser(s) {
+  const enc = s.enceladus;
+  const ventX = enc.x + (Math.random()*0.28-0.14)*enc.r;
+  const ventY = enc.y + enc.r*0.82;
+  const count = 10 + Math.floor(Math.random()*9);
+  const particles = [];
+  for (let i=0; i<count; i++) {
+    const ang = -Math.PI*0.5 + (Math.random()-0.5)*1.1;
+    const spd = 65 + Math.random()*85;
+    particles.push({
+      x:ventX, y:ventY, vx:Math.cos(ang)*spd, vy:Math.sin(ang)*spd,
+      age:0, maxAge:4+Math.random()*3, opacity:1,
+      r:2.2+Math.random()*2,
+      organic: Math.random()<0.55,
+      dest: Math.random()<0.42 ? 'saturn' : 'town',
+      captured:false, orbitAngle:0, orbitSpeed:0,
+    });
+  }
+  s.geysers.push({ particles });
+}
+
+// ─── Page 6: エンケラドゥス ──────────────────
+const PAGE_ENCELADUS = {
+  chapter : '第六章',
+  title   : '間欠泉の水を売る星',
+  hint    : 'エンケラドゥスをクリック → 間欠泉  /  ドラッグ → 移動',
+
+  text: `次がエンケラドゥスだ。
+
+　土星の衛星の中でも小さい方で、直径は約五〇〇キロメートル。東京から大阪の直線距離がほぼそのくらいだから、星としてはかなりの小物だ。それでも、ここが面白い。
+
+　エンケラドゥスの南極付近からは、水蒸気と氷の粒が宇宙空間に向けて噴き出している。カッシーニ探査機が実際にその噴出物の中を通過して成分を分析した結果、有機物と塩化ナトリウム（食塩）が含まれていることがわかった。噴き出した水は土星のEリングになっている。エンケラドゥスは文字通り、水を宇宙にばらまいている星だ。
+
+　地下には液体の海があり、海底には熱水活動がある可能性が高い。エウロパと同様、生命が存在し得る環境の候補だ。つまり、あの間欠泉から噴いてくる水には、生命体由来の有機物が混ざっているかもしれない。
+
+　宇宙不動産的に言うと、エンケラドゥスは「間欠泉がウリの温泉地」みたいな位置づけになるのかもしれない。「宇宙空間に向けて水が吹き出す間欠泉が見えます」という物件説明が成立する。ただし「その水には有機物が混じっています」という一文を付け加えなければならない。
+
+　それを「生命の兆候かもしれない」と取るか、「汚い水」と取るかで入居希望者の反応がわかれそうだ。
+
+　間欠泉の水を集めて売る商売が、ここには成立している。水は宇宙では希少だ。「南極直噴・源泉かけ流し」という看板が立ち、有機物入りの宇宙水が一リットル二八〇クレジットで取引されている。「生命の痕跡が混入しているかもしれない」という点は隠さず告知義務として記載されているのだが、それが逆に付加価値になっている。地球なら産廃処理案件が、ここでは高級品だ。買い手の中には研究者もいれば、「宇宙で一番珍しい水を飲んだ」という体験を求める物好きもいる。
+
+　物件的な問題は重力だ。エンケラドゥスは小さすぎて重力が地球の一パーセント程度しかない。歩くだけで宇宙空間に飛んでいく可能性がある。二四世紀の宇宙不動産業界では、内覧中に外に出た入居希望者がそのまま宇宙に吹っ飛んでいったという事故が語り継がれているらしい。物件案内には「外出の際は必ず重力ブーツを着用し、補助ロープを携行してください」という注意書きが添えられている。
+
+　補助ロープで命をつないでいなければ内覧できない物件を、誰かが「物件」と呼んでいる。エルナはその感覚を少し面白いと思った。
+
+　それでも、ここには商売がある。水があって、売り手がいて、買い手がいる。間欠泉が噴くたびに誰かが桶を持って走る。有機物かもしれないものを、人は普通に売り買いしている。宇宙には、地球の常識が届かない場所が多すぎる。`,
+
+  init(s) {
+    s.enceladus    = { x:Math.round(W*0.40), y:Math.round(H*0.52), r:45 };
+    s.saturn       = { x:Math.round(W*0.72), y:Math.round(H*0.24), r:115 };
+    s.geysers      = [];
+    s.drag         = null;
+    s.time         = 0;
+    s.nextGeyser   = 1.5+Math.random()*2.5;
+    s.townWater    = 0;
+    s.eRingOpacity = 0;
+  },
+
+  update(s, dt) {
+    s.time += dt;
+    s.nextGeyser -= dt;
+    if (s.nextGeyser<=0) { triggerGeyser(s); s.nextGeyser=2.5+Math.random()*3.5; }
+
+    const stx=s.saturn.x, sty=s.saturn.y, str=s.saturn.r;
+    for (const g of s.geysers) {
+      for (const p of g.particles) {
+        p.age += dt;
+        p.opacity = Math.max(0, 1-p.age/p.maxAge);
+        if (p.captured) {
+          p.orbitAngle += dt*(0.22+p.orbitSpeed);
+          p.x = stx+Math.cos(p.orbitAngle)*str*2.82;
+          p.y = sty+Math.sin(p.orbitAngle)*str*0.50;
+          continue;
+        }
+        p.x+=p.vx*dt; p.y+=p.vy*dt;
+        if (p.dest==='saturn') {
+          const dx=stx-p.x, dy=sty-p.y, dist=Math.sqrt(dx*dx+dy*dy);
+          const pull=55/Math.max(dist,55);
+          p.vx+=(dx/dist)*pull*dt*60; p.vy+=(dy/dist)*pull*dt*60;
+          if (dist<str*2.75) {
+            p.captured=true;
+            p.orbitAngle=Math.atan2(p.y-sty,p.x-stx);
+            p.orbitSpeed=Math.random()*0.18;
+            p.maxAge=p.age+4+Math.random()*6;
+            s.eRingOpacity=Math.min(1,s.eRingOpacity+0.04);
+          }
+        } else {
+          p.vy+=26*dt;
+          if (p.y>=H-MB) { s.townWater=Math.min(150,s.townWater+0.5); p.opacity=0; }
+        }
+      }
+      g.particles=g.particles.filter(p=>p.opacity>0.01);
+    }
+    s.geysers=s.geysers.filter(g=>g.particles.length>0);
+    s.eRingOpacity=Math.max(0,s.eRingOpacity-0.008*dt);
+    s.townWater=Math.max(0,s.townWater-0.6*dt);
+  },
+
+  renderBackground(ctx, s) {
+    ctx.fillStyle='#070a10'; ctx.fillRect(0,0,W,H);
+    drawSaturnEnce(s);
+    drawTownEnce(s);
+  },
+
+  getCursor(s,px,py) {
+    const e=s.enceladus;
+    return (px-e.x)**2+(py-e.y)**2<=e.r*e.r ? (s.drag?'grabbing':'grab') : 'default';
+  },
+  onPointerDown(s,px,py) {
+    const e=s.enceladus;
+    if((px-e.x)**2+(py-e.y)**2<=e.r*e.r) s.drag={ox:px-e.x,oy:py-e.y};
+  },
+  onPointerDrag(s,px,py) { if(s.drag){s.enceladus.x=px-s.drag.ox;s.enceladus.y=py-s.drag.oy;} },
+  onPointerUp(s,px,py,wasDrag) {
+    s.drag=null;
+    if(!wasDrag){
+      const e=s.enceladus;
+      if((px-e.x)**2+(py-e.y)**2<=e.r*e.r){triggerGeyser(s);return true;}
+    }
+    return false;
+  },
+
+  getObstacles(s) {
+    const pObs=s.geysers.flatMap(g=>g.particles.filter(p=>!p.captured&&p.opacity>0.15));
+    return [s.enceladus,...pObs];
+  },
+
+  render(ctx,s) {
+    drawEnceladus(s.enceladus, s.time);
+    for (const g of s.geysers)
+      for (const p of g.particles) drawGeyserParticle(p);
+  },
+};
+
+// ═══════════════════════════════════════════════
+// 火星ページ用 描画・ロジック関数
+// ═══════════════════════════════════════════════
+
+// ─── 凸包ユーティリティ ─────────────────────
+function convexHull2D(pts) {
+  if (pts.length < 3) return pts;
+  const p = pts.slice().sort((a,b)=>a.x!==b.x?a.x-b.x:a.y-b.y);
+  const cr=(o,a,b)=>(a.x-o.x)*(b.y-o.y)-(a.y-o.y)*(b.x-o.x);
+  const lo=[], hi=[];
+  for (const pt of p){while(lo.length>=2&&cr(lo[lo.length-2],lo[lo.length-1],pt)<=0)lo.pop();lo.push(pt);}
+  for (let i=p.length-1;i>=0;i--){const pt=p[i];while(hi.length>=2&&cr(hi[hi.length-2],hi[hi.length-1],pt)<=0)hi.pop();hi.push(pt);}
+  hi.pop(); lo.pop();
+  return lo.concat(hi);
+}
+
+// ─── 山ジオメトリ（オリンポス山・盾状火山） ───
+const MT_RINGS_DEF = [
+  {r:1.00,h:0.00},{r:0.88,h:0.08},{r:0.74,h:0.18},{r:0.58,h:0.30},
+  {r:0.44,h:0.42},{r:0.30,h:0.52},{r:0.18,h:0.60},{r:0.10,h:0.66},
+  {r:0.08,h:0.63},
+];
+const MT_SIDES=20, MT_BASE_R=200, MT_HEIGHT=158, MT_FOV_MT=460;
+
+const MT_GEO=(()=>{
+  const verts=[];
+  for (const rg of MT_RINGS_DEF)
+    for (let i=0;i<MT_SIDES;i++){const a=i/MT_SIDES*Math.PI*2;verts.push({x:Math.cos(a)*rg.r*MT_BASE_R,y:rg.h*MT_HEIGHT,z:Math.sin(a)*rg.r*MT_BASE_R});}
+  verts.push({x:0,y:MT_RINGS_DEF[MT_RINGS_DEF.length-1].h*MT_HEIGHT,z:0});
+  const faces=[];
+  for (let ri=0;ri<MT_RINGS_DEF.length-1;ri++){
+    const b0=ri*MT_SIDES,b1=(ri+1)*MT_SIDES;
+    for (let i=0;i<MT_SIDES;i++){const ni=(i+1)%MT_SIDES;faces.push({vi:[b0+i,b0+ni,b1+ni,b1+i],ring:ri});}
+  }
+  const lastB=(MT_RINGS_DEF.length-1)*MT_SIDES,cBot=verts.length-1;
+  for (let i=0;i<MT_SIDES;i++){const ni=(i+1)%MT_SIDES;faces.push({vi:[lastB+i,lastB+ni,cBot,cBot],ring:MT_RINGS_DEF.length-1});}
+  return {verts,faces};
+})();
+
+function projMtVerts(rotY,cx,baseY){
+  const ca=Math.cos(rotY),sa=Math.sin(rotY);
+  return MT_GEO.verts.map(v=>{
+    const rx=v.x*ca+v.z*sa,ry=v.y,rz=-v.x*sa+v.z*ca;
+    const d=MT_FOV_MT/(rz+MT_FOV_MT);
+    return{sx:cx+rx*d,sy:baseY-ry*d,sz:rz,rx,ry,rz};
+  });
+}
+
+function faceNoise(i){ const x=(i*2654435761)>>>0; return((x^(x>>>16))&0xFFFF)/65536; }
+
+function sortMtFaces(proj){
+  const lx=-0.45,ly=0.62,lz=-0.52,ll=Math.sqrt(lx*lx+ly*ly+lz*lz);
+  const result=[];
+  for(let fi=0;fi<MT_GEO.faces.length;fi++){
+    const f=MT_GEO.faces[fi];
+    const[i0,i1,i2,i3]=f.vi;
+    const p0=proj[i0],p1=proj[i1],p2=proj[i2],p3=i3!==i2?proj[i3]:p2;
+    const ex=p1.rx-p0.rx,ey=p1.ry-p0.ry,ez=p1.rz-p0.rz;
+    const fx=p2.rx-p0.rx,fy=p2.ry-p0.ry,fz=p2.rz-p0.rz;
+    const nx=ey*fz-ez*fy,ny=ez*fx-ex*fz,nz=ex*fy-ey*fx;
+    const nl=Math.sqrt(nx*nx+ny*ny+nz*nz)||1;
+    const diff=Math.abs((nx*lx+ny*ly+nz*lz)/(nl*ll));
+    const light=0.28+diff*0.72;
+    let br,bg,bb;
+    if(f.ring>=MT_RINGS_DEF.length-1){br=58;bg=26;bb=12;}
+    else{
+      const t=f.ring/(MT_RINGS_DEF.length-2);
+      br=Math.round(130+t*28); bg=Math.round(62+t*20); bb=Math.round(32+t*16);
+    }
+    // フェイスごとにノイズを加えて岩肌テクスチャ感を出す
+    const n=Math.round((faceNoise(fi)-0.5)*30);
+    const avgZ=(p0.sz+p1.sz+p2.sz+p3.sz)/4;
+    result.push({f,p0,p1,p2,p3,avgZ,
+      r:Math.min(255,Math.max(0,Math.round(br*light)+n)),
+      g:Math.min(255,Math.max(0,Math.round(bg*light)+Math.round(n*0.72))),
+      b:Math.min(255,Math.max(0,Math.round(bb*light)+Math.round(n*0.48))),
+    });
+  }
+  result.sort((a,b)=>b.avgZ-a.avgZ);
+  return result;
+}
+
+function drawMountain3D(sorted){
+  for (const{f,p0,p1,p2,p3,r,g,b} of sorted){
+    ctx.fillStyle=`rgb(${r},${g},${b})`;
+    ctx.beginPath();
+    ctx.moveTo(p0.sx,p0.sy);ctx.lineTo(p1.sx,p1.sy);ctx.lineTo(p2.sx,p2.sy);
+    if(f.vi[3]!==f.vi[2])ctx.lineTo(p3.sx,p3.sy);
+    ctx.closePath();ctx.fill();
+    ctx.strokeStyle='rgba(0,0,0,0.10)';ctx.lineWidth=0.4;ctx.stroke();
+  }
+}
+
+function drawMarsBG(s){
+  // 山の回転 → 時刻 (0=深夜, 0.25=夜明け, 0.5=正午, 0.75=夕暮れ)
+  const df=(((s.mountain.rotY%(Math.PI*2))+Math.PI*2)%(Math.PI*2))/(Math.PI*2);
+  const sunElev=Math.max(0,Math.sin((df-0.25)/0.5*Math.PI));
+  const gY=H*0.82;
+
+  const lc=(a,b,t)=>[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t,a[2]+(b[2]-a[2])*t];
+  const rgb=c=>`rgb(${Math.round(c[0])},${Math.round(c[1])},${Math.round(c[2])})`;
+  const rgba2=(c,a)=>`rgba(${Math.round(c[0])},${Math.round(c[1])},${Math.round(c[2])},${a})`;
+
+  // 火星の空の色 ── 昼は赤ピンク、夕暮れ・夜明けは青い（地球と逆）
+  const nT=[5,2,12],nB=[14,5,22];         // 夜
+  const dwT=[52,72,172],dwB=[212,95,38];   // 夜明け/夕暮れ：青空＋オレンジ地平
+  const noT=[178,68,44],noB=[220,118,68];  // 正午：赤ピンク
+  function skyAt(d){
+    if(d<0.25){const t=Math.pow(d/0.25,0.6);return{t:lc(nT,dwT,t),b:lc(nB,dwB,t)};}
+    if(d<0.50){const t=(d-0.25)/0.25;return{t:lc(dwT,noT,t),b:lc(dwB,noB,t)};}
+    if(d<0.75){const t=(d-0.50)/0.25;return{t:lc(noT,dwT,t),b:lc(noB,dwB,t)};}
+    const t=Math.pow((d-0.75)/0.25,0.4);return{t:lc(dwT,nT,t),b:lc(dwB,nB,t)};
+  }
+  const sk=skyAt(df);
+  const skyG=ctx.createLinearGradient(0,0,0,gY);
+  skyG.addColorStop(0,rgb(sk.t)); skyG.addColorStop(0.65,rgb(lc(sk.t,sk.b,0.65))); skyG.addColorStop(1,rgb(sk.b));
+  ctx.fillStyle=skyG; ctx.fillRect(0,0,W,gY);
+
+  // 星（夜のみ）
+  const stA=Math.max(0,1-sunElev*2.5);
+  if(stA>0.02){
+    const ST=[[0.10,0.07],[0.24,0.11],[0.38,0.04],[0.52,0.13],[0.65,0.06],[0.80,0.10],[0.92,0.05],
+              [0.16,0.18],[0.45,0.03],[0.72,0.16],[0.88,0.20],[0.05,0.22]];
+    for(const[sx,sy]of ST){ctx.fillStyle=`rgba(255,255,255,${stA*0.65})`;ctx.beginPath();ctx.arc(sx*W,sy*gY,1.1,0,Math.PI*2);ctx.fill();}
+  }
+
+  // 太陽（東=左から昇り、西=右に沈む）
+  const sunT2=(df-0.25)/0.50;
+  if(sunT2>=-0.08&&sunT2<=1.08){
+    const st=Math.max(0,Math.min(1,sunT2));
+    const sx2=W*0.10+st*W*0.80;
+    const sy2=gY*0.96-Math.sin(st*Math.PI)*gY*0.88;
+    if(sy2<gY){
+      const el=Math.sin(st*Math.PI);
+      const sCol=lc([255,120,25],[255,252,195],el);
+      const gR=38+78*(1-el);
+      const sg=ctx.createRadialGradient(sx2,sy2,0,sx2,sy2,gR);
+      sg.addColorStop(0,rgba2(sCol,0.55));sg.addColorStop(0.4,rgba2(sCol,0.18));sg.addColorStop(1,'rgba(0,0,0,0)');
+      ctx.fillStyle=sg;ctx.fillRect(sx2-gR,sy2-gR,gR*2,gR*2);
+      ctx.fillStyle=rgb(lc(sCol,[255,255,240],0.5));
+      ctx.beginPath();ctx.arc(sx2,sy2,5,0,Math.PI*2);ctx.fill();
+    }
+  }
+
+  // フォボス（西=右から昇り、東=左に沈む。火星より速く公転し逆行に見える）
+  const phFrac=(((1-df*3)%1)+1)%1;
+  if(phFrac>0.08&&phFrac<0.92){
+    const phX=W*0.88-phFrac*W*0.76;
+    const phY=gY*0.95-Math.sin(phFrac*Math.PI)*gY*0.52;
+    if(phY<gY){
+      ctx.fillStyle=rgba2([168,148,128],0.72+stA*0.18);
+      ctx.beginPath();ctx.ellipse(phX,phY,8,5,0.2,0,Math.PI*2);ctx.fill();
+      ctx.fillStyle='rgba(128,108,88,0.5)';
+      ctx.beginPath();ctx.ellipse(phX-2,phY,3,2,0,0,Math.PI*2);ctx.fill();
+    }
+  }
+
+  // 地面（明るさ連動）
+  const gL=0.28+sunElev*0.72;
+  const gG=ctx.createLinearGradient(0,gY,0,H);
+  gG.addColorStop(0,`rgb(${Math.round(98*gL)},${Math.round(38*gL)},${Math.round(16*gL)})`);
+  gG.addColorStop(1,`rgb(${Math.round(72*gL)},${Math.round(26*gL)},${Math.round(10*gL)})`);
+  ctx.fillStyle=gG;ctx.fillRect(0,gY,W,H-gY);
+
+  // 遠景シルエット
+  const tL=0.22+sunElev*0.45;
+  ctx.fillStyle=`rgb(${Math.round(84*tL)},${Math.round(30*tL)},${Math.round(12*tL)})`;
+  ctx.beginPath();ctx.moveTo(0,gY);
+  ctx.lineTo(W*0.08,gY-H*0.04);ctx.lineTo(W*0.18,gY-H*0.02);ctx.lineTo(W*0.28,gY-H*0.05);
+  ctx.lineTo(W*0.42,gY-H*0.02);ctx.lineTo(W*0.58,gY-H*0.04);ctx.lineTo(W*0.70,gY-H*0.02);
+  ctx.lineTo(W*0.82,gY-H*0.05);ctx.lineTo(W*0.92,gY-H*0.02);ctx.lineTo(W,gY-H*0.03);
+  ctx.lineTo(W,H);ctx.lineTo(0,H);ctx.closePath();ctx.fill();
+}
+
+function isOverMountain(s,px,py){
+  const dx=Math.abs(px-s.mountain.cx),dy=s.mountain.baseY-py;
+  return dx<230&&dy>-10&&dy<195;
+}
+
+function isOverRover(rv,px,py){return(px-rv.x)**2+(py-(rv.y-14))**2<=30*30;}
+
+function drawRover(rv){
+  const{x,y}=rv, d=rv.vx>=0?1:-1;
+  // ホイール
+  ctx.fillStyle='#3A2818';
+  for(const wx of[-14,-5,5,14]){ctx.beginPath();ctx.arc(x+wx*d,y-2,5,0,Math.PI*2);ctx.fill();}
+  // アクスル
+  ctx.strokeStyle='#5A4030';ctx.lineWidth=2;
+  ctx.beginPath();ctx.moveTo(x-14*d,y-2);ctx.lineTo(x+14*d,y-2);ctx.stroke();
+  // ボディ
+  ctx.fillStyle='#7A6050';ctx.fillRect(x-16*d,y-14,32,10);
+  // ソーラーパネル
+  ctx.fillStyle='#1A4888';
+  ctx.fillRect(x-26*d,y-17,10,7);ctx.fillRect(x+16*d,y-17,10,7);
+  // マスト
+  ctx.strokeStyle='#5A4030';ctx.lineWidth=1.5;
+  ctx.beginPath();ctx.moveTo(x+5*d,y-14);ctx.lineTo(x+5*d,y-27);ctx.stroke();
+  // カメラヘッド
+  ctx.fillStyle='#9A7858';ctx.beginPath();ctx.arc(x+5*d,y-27,3.5,0,Math.PI*2);ctx.fill();
+}
+
+function drawDustStorm(s){
+  if(s.stormLevel<0.01) return;
+  ctx.save();
+  for(const p of s.dustParticles){
+    const a=s.stormLevel*(0.12+p.flicker*0.14);
+    const g=ctx.createLinearGradient(p.x,p.y,p.x+p.len,p.y);
+    g.addColorStop(0,'rgba(172,90,32,0)');
+    g.addColorStop(0.45,`rgba(182,98,38,${a})`);
+    g.addColorStop(1,'rgba(172,90,32,0)');
+    ctx.strokeStyle=g;ctx.lineWidth=0.5+p.flicker;
+    ctx.beginPath();ctx.moveTo(p.x,p.y);ctx.lineTo(p.x+p.len,p.y);ctx.stroke();
+  }
+  ctx.fillStyle=`rgba(172,82,28,${s.stormLevel*0.52})`;
+  ctx.fillRect(0,0,W,H);
+  ctx.restore();
+}
+
+function drawMarsClockPanel(s){
+  // 山のrotYを仮想時間に変換（1回転=1地球日=1ソル）
+  const days=s.mountain.rotY/(2*Math.PI);
+  const eSec=days*86400;
+  const mSec=days*88775;
+  const diff=Math.abs(mSec-eSec); // 累積お得秒数（常に正）
+  const fmt=t=>{
+    const at=Math.abs(t);
+    const h=Math.floor(at/3600),m=Math.floor(at/60)%60,s2=Math.floor(at)%60;
+    return`${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(s2).padStart(2,'0')}`;
+  };
+  const px=W-14,py=H-MB-120,pw=178,ph=116;
+  ctx.save();
+  ctx.fillStyle='rgba(8,4,18,0.82)';ctx.fillRect(px-pw,py,pw,ph);
+  ctx.strokeStyle='rgba(120,75,35,0.40)';ctx.lineWidth=1;ctx.strokeRect(px-pw,py,pw,ph);
+  ctx.textAlign='right';
+  ctx.font='9px monospace';ctx.fillStyle='rgba(165,140,105,0.75)';ctx.fillText('EARTH TIME',px-10,py+18);
+  ctx.font='bold 11px monospace';ctx.fillStyle='rgba(215,190,155,0.95)';ctx.fillText(fmt(eSec),px-10,py+33);
+  ctx.font='9px monospace';ctx.fillStyle='rgba(255,148,82,0.80)';ctx.fillText('SOL TIME (MARS)',px-10,py+53);
+  ctx.font='bold 11px monospace';ctx.fillStyle='rgba(255,195,138,0.95)';ctx.fillText(fmt(mSec),px-10,py+68);
+  // 差分を大きく強調
+  ctx.font='8px monospace';ctx.fillStyle='rgba(95,230,135,0.70)';ctx.fillText('累積お得',px-10,py+86);
+  ctx.font='bold 15px monospace';ctx.fillStyle='rgba(95,230,135,0.98)';ctx.fillText(`+${fmt(diff)}`,px-10,py+104);
+  ctx.restore();
+}
+
+// ─── Page 7: 火星 ────────────────────────────
+const PAGE_MARS={
+  chapter:'第七章', title:'39分お得な星',
+  hint:'山ドラッグ→回転/時間変化  山クリック→砂嵐  ローバードラッグ→移動',
+
+  text:`最後に火星の話をしたい。
+
+　火星は太陽系の中でもいちばん「地球に近い」感覚で語られる惑星だ。第二の地球候補として移住の話が出るのもここで、イーロン・マスクが宇宙船を送り込もうとしているのもここだ。自転軸の傾きが地球と近いから四季もある。赤っぽい砂漠が広がる地表があって、極には水の氷もある。
+
+　そして、一日の長さが地球とほぼ一緒だ。
+
+　「ほぼ」というのがミソで、火星の一日は二四時間三九分三五秒ある。地球より三九分長い。この一日のことを惑星科学者たちは「ソル（Sol）」と呼んでいて、映画『オデッセイ』で火星に一人取り残された宇宙飛行士が「ソル五四九」と数えていたのを覚えている人もいるかもしれない。
+
+　さてこの三九分、宇宙不動産的に考えるとどういう売り文句になるか。
+
+　「毎日三九分お得です」だ。一年（火星では六八七地球日＝六六八ソルある）換算すると、年間で約四三七時間、一八日分以上を余分に生きることになる……と言えなくもない。
+
+　ただし現実は当然そう甘くない。火星の地表気温は平均マイナス六五度で、大気は地球の一〇〇〇分の六しかなく、主成分は二酸化炭素だ。宇宙線も一〇〇倍以上降り注ぐ。そして年に何度か、惑星全体を覆う砂嵐（ダストストーム）が発生し、数ヶ月にわたって地表を闇の中に沈める。外に出られない日が年間で何ヶ月もある星だ。「テラス付き物件」とは絶対に書けない。
+
+　それでも面白いのは、この三九分が人間の体内時計との相性がいいという話だ。人間の体内時計は厳密には二四時間より少し長い（約二四時間一〇〜一五分程度）とされていて、毎朝光を浴びてリセットしないとどんどんズレていく。火星の一ソル二四時間三九分は、その体内時計のズレと少し近い方向にある。「火星は夜更かし体質の人間のための星だ」という話もある。物件の案内で「夜型の方にも暮らしやすい設計です」とさらっと書いてあったら笑える。
+
+　そしてもうひとつ、火星には太陽系最大の山がある。オリンポス山だ。高さ約二七キロメートル、エベレストの三倍。底部の直径は約六〇〇キロメートルに及ぶ。山の端に立っても山頂が見えない。地平線の向こうに隠れてしまう。「山の上に立っているのに山頂が見えない山」だ。マリネリス峡谷は長さ約四〇〇〇キロメートル、深さ最大七キロメートル。太陽系最大の不動産がある星だと言えなくもない。
+
+　エルナはその山を思った。地平線に隠れるほど広い山。密閉施設の中で過ごす、赤い空。それでも人間はここに住もうとしている。住む気でいる。そこがすごいと思う。
+
+　SF小説でも火星のソルはよく使われるネタで、深夜にちょうど三九分間時計が止まる「タイムスリップ」という習慣が描かれた作品がある。その三九分は「魔女の時間」と呼ばれ、地球とは違うルールが許される時間になる、という設定だ。
+
+　二四世紀の宇宙不動産業者が火星の物件を紹介するとしたら、この三九分の使い方を絶対に売り文句に入れてくると思う。「毎日三九分、地球のルールが届かない時間があります」と書いてあったら、ちょっと住みたくなるかもしれない。`,
+
+  init(s){
+    s.mountain={cx:Math.round(W*0.25),baseY:Math.round(H*0.80),rotY:0.4};
+    s.drag=null; s.time=0; s.projVerts=null; s.sortedFaces=null;
+    // 砂嵐
+    s.stormLevel=0; s.stormTarget=0; s.stormTimer=0;
+    s.dustParticles=Array.from({length:72},()=>({
+      x:Math.random()*W, y:Math.random()*H,
+      vx:-(78+Math.random()*108), vy:(Math.random()-0.5)*10,
+      len:24+Math.random()*52, flicker:Math.random(),
+    }));
+    // ローバー（ランダムワンダー）
+    s.rover={x:Math.round(W*0.70),y:Math.round(H*0.78),vx:0,vy:0,
+             tx:W*0.70,ty:H*0.78,wt:0,spd:42};
+    s.roverDrag=null;
+  },
+
+  update(s,dt){
+    s.time+=dt;
+    if(!s.drag) s.mountain.rotY+=0.006*dt;
+    // 砂嵐
+    s.stormLevel+=(s.stormTarget-s.stormLevel)*Math.min(1,dt*0.35);
+    if(s.stormTarget>0.5){ s.stormTimer+=dt; if(s.stormTimer>20){s.stormTarget=0;s.stormTimer=0;} }
+    if(s.stormLevel>0.02){
+      for(const p of s.dustParticles){
+        p.x+=p.vx*dt; p.y+=p.vy*dt;
+        p.flicker=0.25+Math.abs(Math.sin(s.time*9+p.len*0.1))*0.35;
+        if(p.x<-p.len-10){p.x=W+12;p.y=Math.random()*H;}
+      }
+    }
+    // ローバーワンダー（ドラッグ中は停止）
+    if(!s.roverDrag){
+      const rv=s.rover;
+      rv.wt-=dt;
+      if(rv.wt<=0){
+        rv.tx=W*0.08+Math.random()*W*0.84;
+        rv.ty=H*0.20+Math.random()*H*0.65;
+        rv.spd=35+Math.random()*30;
+        rv.wt=2+Math.random()*3;
+      }
+      const dx=rv.tx-rv.x, dy=rv.ty-rv.y;
+      const dist=Math.sqrt(dx*dx+dy*dy);
+      if(dist>8){
+        rv.vx=(dx/dist)*rv.spd; rv.vy=(dy/dist)*rv.spd;
+        rv.x+=rv.vx*dt; rv.y+=rv.vy*dt;
+      } else {rv.vx=0;rv.vy=0;}
+    }
+  },
+
+  renderBackground(ctx,s){drawMarsBG(s);},
+
+  getCursor(s,px,py){
+    if(s.roverDrag) return 'grabbing';
+    if(isOverRover(s.rover,px,py)) return 'grab';
+    if(isOverMountain(s,px,py)) return s.drag?'grabbing':'ew-resize';
+    return 'default';
+  },
+
+  onPointerDown(s,px,py){
+    if(isOverRover(s.rover,px,py)){
+      s.roverDrag={ox:px-s.rover.x,oy:py-s.rover.y}; return;
+    }
+    if(isOverMountain(s,px,py)) s.drag={x:px,rotY:s.mountain.rotY};
+  },
+
+  onPointerDrag(s,px,py){
+    if(s.roverDrag){s.rover.x=px-s.roverDrag.ox;s.rover.y=py-s.roverDrag.oy;return;}
+    if(s.drag)s.mountain.rotY=s.drag.rotY+(px-s.drag.x)*0.007;
+  },
+
+  onPointerUp(s,px,py,wasDrag){
+    if(s.roverDrag){
+      s.roverDrag=null;
+      // 放した位置から1.5秒後に新しいターゲットへ向かう
+      s.rover.wt=1.5; s.rover.vx=0; s.rover.vy=0;
+      return true;
+    }
+    s.drag=null;
+    if(!wasDrag){
+      if(isOverMountain(s,px,py)){
+        s.stormTarget=s.stormTarget<0.5?1.0:0.0; s.stormTimer=0; return true;
+      }
+    }
+    return false;
+  },
+
+  getObstacles(s){
+    const proj=projMtVerts(s.mountain.rotY,s.mountain.cx,s.mountain.baseY);
+    s.projVerts=proj; s.sortedFaces=sortMtFaces(proj);
+    const hull=convexHull2D(proj.map(p=>({x:p.sx,y:p.sy})));
+    const rv=s.rover;
+    return[{poly:hull},{x:rv.x,y:rv.y-14,r:28}];
+  },
+
+  render(ctx,s){
+    if(s.sortedFaces) drawMountain3D(s.sortedFaces);
+    drawRover(s.rover);
+    drawDustStorm(s);
+    drawMarsClockPanel(s);
+  },
+};
+
+// ─── Page 2: プレースホルダー ─────────────────
+// 次の話を書いたらここを差し替える
+const PAGE_DIAMOND_HOUSE = {
+  chapter : '第二章',
+  title   : '安普請の宮殿',
+  hint    : '',
+
+  text: `　翌日、エルナは不動産のホロを眺めていた。
+
+　三件目の物件説明を見ていたとき、彼女は気づいた。外壁の仕様欄に、さりげなく書かれた文字。「ダイヤモンド充填工法採用」。星評価は五段階中の二だった。価格帯は下から二番目のカテゴリに属していた。
+
+　エルナはスクロールを止めた。
+
+「ダイヤモンドの壁が、安っぽいってことか」
+
+　誰に言うでもなく、つぶやいた。
+
+　なぜだか笑えなかった。宝石というものが何かを失った瞬間に、自分が立ち会ってしまったような気がして。いや、その瞬間はとっくに過ぎていて、自分はただ今になってそれを知ったというだけなのだが。
+
+　窓の外には夜空があった。海王星はもう見えない方角だったが、エルナにはなんとなく、あの青い星の位置がわかる気がした。今も降り続けているのだろう。誰にも拾われないまま。`,
+
+  init(s)              { s.time = 0; },
+  update(s, dt)        { s.time += dt; },
+  getCursor()          { return 'default'; },
+  onPointerDown()      {},
+  onPointerDrag()      {},
+  onPointerUp()        { return false; },
+  getObstacles()       { return []; },
+  render()             {},
+};
+
+// ─── ページリスト（ここに追加していく） ────────
+const PAGES = [
+  PAGE_NEPTUNE,
+  PAGE_DIAMOND_HOUSE,
+  PAGE_IO,
+  PAGE_EUROPA,
+  PAGE_TITAN,
+  PAGE_ENCELADUS,
+  PAGE_MARS,
+];
+
+// ─── ページ管理 ───────────────────────────────
+let pageIdx     = 0;
+let pageState   = {};
+let fadeProg    = 0;   // 0=表示 / 1=真っ黒
+let fadeDir     = 0;   // 1=アウト中 / -1=イン中 / 0=静止
+let pendingPage = -1;
+
+function enterPage(idx) {
+  pageIdx   = idx;
+  pageState = {};
+  PAGES[idx].init(pageState);
+}
+
+function goToPage(idx) {
+  if (idx < 0 || idx >= PAGES.length || fadeDir !== 0) return;
+  pendingPage = idx;
+  fadeDir     = 1;
+}
+
+// ─── メインレンダリング ───────────────────────
+function render() {
+  const page = PAGES[pageIdx];
+  const obs  = page.getObstacles(pageState);
+
+  ctx.fillStyle = '#070a10';
+  ctx.fillRect(0, 0, W, H);
+
+  // ページ固有の背景（テキストの後ろ）
+  if (page.renderBackground) page.renderBackground(ctx, pageState);
+
+  renderRules();
+  renderText(page.text, obs);
+  page.render(ctx, pageState);
+  renderHeader(page);
+  renderNav(page, pageIdx);
+
+  // フェードオーバーレイ
+  if (fadeProg > 0) {
+    ctx.fillStyle = `rgba(7, 10, 16, ${fadeProg})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+// ─── RAFアニメーションループ ──────────────────
+let lastT = 0;
+function loop(t) {
+  const dt = Math.min((t - lastT) / 1000, 0.05);
+  lastT = t;
+
+  // フェード処理
+  if (fadeDir === 1) {
+    fadeProg = Math.min(fadeProg + dt * 4, 1);
+    if (fadeProg >= 1) { enterPage(pendingPage); fadeDir = -1; }
+  } else if (fadeDir === -1) {
+    fadeProg = Math.max(fadeProg - dt * 4, 0);
+    if (fadeProg <= 0) fadeDir = 0;
+  }
+
+  PAGES[pageIdx].update(pageState, dt);
+  render();
+  requestAnimationFrame(loop);
+}
+
+// ─── リサイズ ─────────────────────────────────
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  W   = window.innerWidth;
+  H   = window.innerHeight;
+  cvs.width  = Math.round(W * DPR);
+  cvs.height = Math.round(H * DPR);
+  cvs.style.width  = W + 'px';
+  cvs.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  CWC.clear();
+}
+
+// ─── 入力処理 ─────────────────────────────────
+let pdPos  = null;
+let isDrag = false;
+
+function onDown(px, py) {
+  pdPos  = { px, py };
+  isDrag = false;
+  PAGES[pageIdx].onPointerDown(pageState, px, py);
+}
+
+function onMove(px, py) {
+  if (!pdPos) {
+    const page = PAGES[pageIdx];
+    if (page.getCursor) cvs.style.cursor = page.getCursor(pageState, px, py);
+    // イオページ: 木星ホバーでグロー
+    if (pageState.jupiter) {
+      const j = pageState.jupiter;
+      pageState.jupiterHover = (px-j.x)**2 + (py-j.y)**2 <= j.r*j.r;
+    }
+    return;
+  }
+  const dx = px - pdPos.px, dy = py - pdPos.py;
+  if (Math.sqrt(dx * dx + dy * dy) > 4) isDrag = true;
+  if (isDrag) PAGES[pageIdx].onPointerDrag(pageState, px, py);
+}
+
+function onUp(px, py) {
+  if (!pdPos) return;
+  const consumed = PAGES[pageIdx].onPointerUp(pageState, px, py, isDrag);
+  // 画面端クリックでページ遷移（ドラッグでも消費されてもいない場合）
+  if (!isDrag && !consumed) {
+    if (px < W * 0.20 && pageIdx > 0)                goToPage(pageIdx - 1);
+    if (px > W * 0.80 && pageIdx < PAGES.length - 1) goToPage(pageIdx + 1);
+  }
+  pdPos  = null;
+  isDrag = false;
+}
+
+// マウス
+cvs.addEventListener('mousedown',    e => onDown(e.clientX, e.clientY));
+window.addEventListener('mousemove', e => onMove(e.clientX, e.clientY));
+window.addEventListener('mouseup',   e => onUp(e.clientX, e.clientY));
+
+// タッチ
+cvs.addEventListener('touchstart', e => {
+  e.preventDefault();
+  const t = e.touches[0]; onDown(t.clientX, t.clientY);
+}, { passive: false });
+window.addEventListener('touchmove', e => {
+  if (pdPos) e.preventDefault();
+  const t = e.touches[0]; onMove(t.clientX, t.clientY);
+}, { passive: false });
+window.addEventListener('touchend', e => {
+  const t = e.changedTouches[0]; onUp(t.clientX, t.clientY);
+});
+
+// キーボード
+window.addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight' || e.key === 'ArrowDown') goToPage(pageIdx + 1);
+  if (e.key === 'ArrowLeft'  || e.key === 'ArrowUp')   goToPage(pageIdx - 1);
+});
+
+// ─── 起動 ─────────────────────────────────────
+window.addEventListener('resize', resize);
+resize();
+enterPage(0);
+document.fonts.ready.then(() => { CWC.clear(); });
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
